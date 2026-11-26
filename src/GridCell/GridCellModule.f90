@@ -499,9 +499,10 @@ module GridCellModule
         real(dp)        :: Q_outflow     !! Outflow from this grid cell [m3/timestep]
         integer         :: i             ! Iterator
         Q_outflow = 0
-        ! Loop through the reaches and sum up the outflow from those that are a grid cell outflow
+        ! Loop through the reaches and sum up the outflow from those that leave the cell,
+        ! to the next cell or out of the model domain (the catchment outlet)
         do i = 1, me%nReaches
-            if (me%colRiverReaches(i)%item%isGridCellOutflow) then
+            if (me%colRiverReaches(i)%item%isGridCellOutflow .or. me%colRiverReaches(i)%item%isDomainOutflow) then
                 Q_outflow = Q_outflow + me%colRiverReaches(i)%item%Q%outflow
             end if
         end do
@@ -515,7 +516,7 @@ module GridCellModule
         j_spm_outflow = 0.0_dp
         ! Loop through reaches and sum the SPM outflow for the grid cell outflows
         do i = 1, me%nReaches
-            if (me%colRiverReaches(i)%item%isGridCellOutflow) then
+            if (me%colRiverReaches(i)%item%isGridCellOutflow .or. me%colRiverReaches(i)%item%isDomainOutflow) then
                 j_spm_outflow = j_spm_outflow + me%colRiverReaches(i)%item%j_spm%outflow
             end if
         end do
@@ -1049,9 +1050,10 @@ module GridCellModule
                     call ERROR_HANDLER%trigger(errors=res%errors)
                     return
             end select
-            ! Normalize by sediment volume (bedArea * layer depth) to get PEC [kg/m3]
+            ! The layer pool is per m2 of bed [kg/m2]: divide by the layer depth to get
+            ! the PEC [kg/m3] (the bed-area weights below give the cell average)
             if (C%sedimentLayerDepth(l) > C%epsilon) then
-                partial(i,:,:,:) = tmp_cont%c / (me%colRiverReaches(i)%item%bedArea * C%sedimentLayerDepth(l))
+                partial(i,:,:,:) = tmp_cont%c / C%sedimentLayerDepth(l)
             else
                 partial(i,:,:,:) = 0.0_dp
             end if
@@ -1169,7 +1171,7 @@ end function
         end if
         do i = 1, me%nReaches
             associate (reach => me%colRiverReaches(i)%item)
-                if (reach%isGridCellOutflow) then
+                if (reach%isGridCellOutflow .or. reach%isDomainOutflow) then
                     call j_contaminant_outflow%add(reach%j_contaminant_outflow)
                 end if
             end associate
@@ -1184,7 +1186,7 @@ end function
         type(Contaminant) :: tmp_cont
         j_dissolved_outflow = 0.0_dp
         do i = 1, me%nReaches
-            if (me%colRiverReaches(i)%item%isGridCellOutflow) then
+            if (me%colRiverReaches(i)%item%isGridCellOutflow .or. me%colRiverReaches(i)%item%isDomainOutflow) then
                 tmp_cont = me%colRiverReaches(i)%item%get_m_contaminant()
                 j_dissolved_outflow = j_dissolved_outflow + tmp_cont%m_dissolved
             end if
