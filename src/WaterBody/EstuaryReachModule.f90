@@ -187,6 +187,7 @@ contains
             call me%updateDisplacement(t, i, dt, dQ_in, dj_spm_erosion, dj_spm_inflow, &
                                       dj_contaminant_erosion_sources, dj_contaminant_inflow, T_water_t)
         end do
+        if (allocated(me%bedSediment)) call me%bedSediment%report_stripped(me%ref, t, nDisp)
 
         me%C_spm = divideCheckZero(me%m_spm, me%volume)
 

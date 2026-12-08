@@ -649,6 +649,7 @@ module LakeSegmentModule
             dj_spm_resus_perArea = flushToZero(me%k_resus * me%bedSediment%Mf_bed_by_size() * dt)
             dj_spm_resus_perArea_ = dj_spm_resus_perArea
             call rslt%addErrors(.errors. me%bedSediment%resuspend(dj_spm_resus_perArea_))
+            call me%bedSediment%report_stripped(me%ref, t, 1)
             dj_spm_resus_perArea = dj_spm_resus_perArea - dj_spm_resus_perArea_
             dj_spm_resus = dj_spm_resus_perArea * me%bedArea
 

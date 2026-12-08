@@ -472,7 +472,13 @@ contains
                 L = L + 1
             end do
             if (FS_resusp(S) > 0) then
-                call r%addError(ErrorInstance(1, "All sediment of size class " // trim(str(S)) // " resuspended", .false., [tr]))
+                ! All of this size class left the bed. Counted here and logged once per
+                ! time step by report_stripped (was a warning per displacement)
+                if (.not. allocated(me%nStripped)) then
+                    allocate(me%nStripped(me%nSizeClasses))
+                    me%nStripped = 0
+                end if
+                me%nStripped(S) = me%nStripped(S) + 1
             end if
         end do
         call r%setData(FS)

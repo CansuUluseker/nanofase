@@ -7,6 +7,8 @@ module ReachModule
     use netcdf
     use DataInputModule, only: DATASET
     use ConstantsDefaultsModule, only: defaultSlope
+    use LoggerModule, only: LOGR
+    use UtilModule, only: str
     use ContaminantModule
     use FineSedimentModule
     implicit none
@@ -548,43 +550,68 @@ module ReachModule
         end if
     end function
 
-    !> Set the length and slope of this reach, based on inflows and outflow reach locations
+    !> Set the length and slope of this reach, based on inflows and outflow reach locations.
+    !! The slope is the DEM drop from the upstream point (this cell for a headwater, else
+    !! the inflow cell) to the outflow cell. The catchment outlet drains to a cell outside
+    !! the model domain, which usually has no elevation (the DEM holds its fill value there,
+    !! or the cell is off the grid). Using that fill value gave the outlet reach a slope of
+    !! ~1e5 m/m, a depth of millimetres and a velocity of hundreds of m/s. For such a reach the
+    !! slope is taken from the drop between the upstream point and this cell instead.
     subroutine setReachLengthAndSlopeReach(me)
         class(Reach) :: me                  !! This Reach instance
         real(dp) :: dx, dy, dz              ! Difference in height and (x,y) position at start and end of reach
+        real(dp) :: dist                    ! Distance between the upstream and this cell's centre [m]
+        integer :: x0, y0                   ! Upstream point: this cell (headwater) or the inflow cell
 
         if (me%isHeadwater) then
             ! If headwater, assume reach starts in centre of cell
-            dx = (me%x - me%outflowArr(2)) * 0.5 * DATASET%gridRes(1)
-            dy = (me%y - me%outflowArr(3)) * 0.5 * DATASET%gridRes(2)
-            ! Difference in elevation from start of reach and outflow, converted from dm to m
-            if (allocated(DATASET%dem)) then
-                dz = real(DATASET%dem(me%x, me%y) - DATASET%dem(me%outflowArr(2), me%outflowArr(3))) / 10.0
-            end if
+            x0 = me%x
+            y0 = me%y
         else
             ! If not headwater, use distance between inflow and outflow to calculate length
             ! All inflows to this reach will be from same cell, so just use first in array
-            dx = (me%inflowsArr(1,2) - me%outflowArr(2)) * 0.5 * DATASET%gridRes(1)
-            dy = (me%inflowsArr(1,3) - me%outflowArr(3)) * 0.5 * DATASET%gridRes(2)
-            ! Difference in elevation from inflow to outflow, converted from dm to m
-            if (allocated(DATASET%dem)) then
-                dz = real(DATASET%dem(me%inflowsArr(1,2), me%inflowsArr(1,3)) &
-                     - DATASET%dem(me%outflowArr(2), me%outflowArr(3))) / 10.0
-            end if
+            x0 = me%inflowsArr(1,2)
+            y0 = me%inflowsArr(1,3)
         end if
+        dx = (x0 - me%outflowArr(2)) * 0.5 * DATASET%gridRes(1)
+        dy = (y0 - me%outflowArr(3)) * 0.5 * DATASET%gridRes(2)
         ! A touch of trig to calculate reach length and slope
         me%length = sqrt(dx**2 + dy**2)
-        ! If a DEM was provided, then use the calculated dz to get the slope gradient. Otherwise,
+        ! If a DEM was provided, then use the elevation drop to get the slope gradient. Otherwise,
         ! default to what is provided in DefaultsModule
         if (allocated(DATASET%dem)) then
-            ! Rivers can't flow uphill, so if dz is negative, the gridding is causing too 
+            ! Rivers can't flow uphill, so if dz is negative, the gridding is causing too
             ! much loss of data to reasonably calculate slope. If this is the case, we assume
             ! the slope must be small and set the minimum slope to that specified in config
             ! (which defaults to 0.0001)
-            me%slope = max(divideCheckZero(dz, me%length), C%minStreamSlope)           ! [m/m]
+            if (demIsValid(me%outflowArr(2), me%outflowArr(3))) then
+                ! Difference in elevation from the upstream point to the outflow, dm -> m
+                dz = real(DATASET%dem(x0, y0) - DATASET%dem(me%outflowArr(2), me%outflowArr(3))) / 10.0
+                me%slope = max(divideCheckZero(dz, me%length), C%minStreamSlope)           ! [m/m]
+            else if (.not. me%isHeadwater .and. demIsValid(x0, y0) .and. demIsValid(me%x, me%y)) then
+                ! Outflow cell has no elevation: drop from the inflow cell to this cell
+                dz = real(DATASET%dem(x0, y0) - DATASET%dem(me%x, me%y)) / 10.0
+                dist = sqrt(((x0 - me%x) * DATASET%gridRes(1))**2 + ((y0 - me%y) * DATASET%gridRes(2))**2)
+                me%slope = max(divideCheckZero(dz, dist), C%minStreamSlope)
+                call LOGR%add("Outflow cell of " // trim(me%ref) // " has no DEM elevation; slope " // &
+                    "taken from the inflow cell to this cell: " // trim(str(me%slope)) // " m/m")
+            else
+                me%slope = C%minStreamSlope
+                call LOGR%add("Outflow cell of " // trim(me%ref) // " has no DEM elevation; " // &
+                    "using min_stream_slope: " // trim(str(me%slope)) // " m/m")
+            end if
         else
             me%slope = defaultSlope     ! 0.0005 m/m
         end if
+
+    contains
+
+        !> Is (x, y) on the grid with a real elevation (not the NetCDF fill value)?
+        logical function demIsValid(x, y)
+            integer, intent(in) :: x, y
+            demIsValid = x >= 1 .and. x <= size(DATASET%dem, 1) .and. y >= 1 .and. y <= size(DATASET%dem, 2)
+            if (demIsValid) demIsValid = DATASET%dem(x, y) > -100000      ! dm, i.e. above -10 km
+        end function
     end subroutine
 
 !-------------!

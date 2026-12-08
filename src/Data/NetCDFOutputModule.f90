@@ -2,7 +2,7 @@ module NetCDFOutputModule
     use PFASConstantsModule, only: PFAS_AQ, PFAS_SOL, PFAS_SPM, PFAS_AWI, PFAS_FOAM, PFAS_AIR, PFAS_NPHASES
     use GlobalsModule, only: C, dp
     use UtilModule
-    use mo_netcdf, only: NcDataset, NcVariable, NcDimension, nf90_fill_int, nf90_fill_double
+    use mo_netcdf, only: NcDataset, NcVariable, NcDimension, nf90_fill_int, nf90_fill_double, nf90_fill_float
     use DataInputModule, only: DATASET
     use ContaminantModule, only: Contaminant  
     use ResultModule     
@@ -20,8 +20,25 @@ module NetCDFOutputModule
 ! This module has been converted from nanoparticle free/attached/SPM-size pools
 ! to PFAS phase pools: AQ, SOL, SPM, AWI, FOAM and AIR. Groundwater is handled
 ! as an exported boundary flux, not as an internal P-FASE compartment.
+!
+! File layout: every variable is written with x and y as its LAST dimensions in
+! the file, e.g. water__m_contaminant(t, w, pfas_phase, y, x), so that GIS tools
+! (GDAL/QGIS), ncview and Panoply read each slice as a georeferenced map. The
+! in-memory arrays keep their (..., x, y, t) order; xy_first (dimensions),
+! xy_first_data (whole chunks) and put (single values, 'itr' mode) reorder them.
+! Cells outside the model domain hold the fill value.
 ! -----------------------------------------------------------------------------
-    
+
+
+    !> Reorder an in-memory output chunk (..., x, y, t) to the file's dimension order
+    interface xy_first_data
+        module procedure xy_first_4, xy_first_5
+    end interface
+
+    !> Write one value, or one vector along the first non-spatial dimension, in 'itr' mode
+    interface put
+        module procedure put_scalar, put_vector
+    end interface
 
     !> Class for outputting data to a NetCDF file
     type, public :: NetCDFOutput
@@ -137,6 +154,9 @@ module NetCDFOutputModule
         procedure, private  :: getMaxReaches
         procedure, public   :: newChunk => newChunkNetCDFOutput
         procedure, public   :: finaliseChunk => finaliseChunkNetCDFOutput
+        procedure, public   :: writeSoilBiotaChunk => writeSoilBiotaChunkNetCDFOutput
+        procedure, public   :: deallocateSoilBiota => deallocateSoilBiotaNetCDFOutput
+        procedure, public   :: allocateSoilBiota => allocateSoilBiotaNetCDFOutput
         procedure, public   :: close => closeNetCDFOutput
     end type
 
@@ -183,7 +203,7 @@ module NetCDFOutputModule
         class(NetCDFOutput) :: me
         integer             :: t, tInChunk, x, y, w
         type(Contaminant)   :: cont, j_cont_outflow, j_cont_deposited, j_cont_resuspended
-        real(dp)            :: C_total, C_dissolved
+        real(dp)            :: C_total, C_dissolved, C_attached
         type(Result)        :: r_create
         type(Result0D)      :: r
         character(len=256)  :: tr
@@ -234,35 +254,17 @@ module NetCDFOutputModule
                 j_cont_deposited  = reach%j_contaminant_deposition
                 j_cont_resuspended= reach%j_contaminant_resuspension
 
+                C_attached = merge(sum(cont%get_phase(PFAS_SPM)) / reach%volume, 0.0_dp, reach%volume > C%epsilon)
                 if (C%netCDFWriteMode == 'end') then
-                    ! ---- form-first ----
-                    me%output_water__m_contaminant(PFAS_AQ,w,x,y,tInChunk) = sum(cont%c(:,:,PFAS_AQ))
-                    me%output_water__m_contaminant(PFAS_SOL,w,x,y,tInChunk) = sum(cont%c(:,:,PFAS_SOL))
-                    me%output_water__m_contaminant(PFAS_SPM,w,x,y,tInChunk) = sum(cont%c(:,:,PFAS_SPM))
-
+                    ! Every PFAS phase, in pfas_phase order (AQ, SOL, SPM, AWI, FOAM, AIR)
+                    me%output_water__m_contaminant(:,w,x,y,tInChunk) = phase_totals(cont)
                     me%output_water__C_contaminant(w,x,y,tInChunk)        = C_total
-                    me%output_water__C_contaminant_free(w,x,y,tInChunk)   = sum(cont%get_free())    / reach%volume
+                    me%output_water__C_contaminant_free(w,x,y,tInChunk)   = C_dissolved
                     ! Particle-bound PFAS in the water column is the SPM-sorbed slot
-                    me%output_water__C_contaminant_attached(w,x,y,tInChunk)= &
-                        sum(cont%get_phase(PFAS_SPM)) / reach%volume
-
-                    me%output_water__j_contaminant_outflow(1,w,x,y,tInChunk) = &
-                        sum(j_cont_outflow%c(:,:,PFAS_AQ))
-                    me%output_water__j_contaminant_outflow(2,w,x,y,tInChunk) = &
-                        sum(j_cont_outflow%c(:,:,PFAS_SPM))
-                    me%output_water__j_contaminant_outflow(3,w,x,y,tInChunk) = sum(j_cont_outflow%c(:,:,PFAS_AQ))
-
-                    me%output_water__j_contaminant_deposited(1,w,x,y,tInChunk) = &
-                        sum(j_cont_deposited%c(:,:,PFAS_AQ))
-                    me%output_water__j_contaminant_deposited(2,w,x,y,tInChunk) = &
-                        sum(j_cont_deposited%c(:,:,PFAS_SPM))
-                    me%output_water__j_contaminant_deposited(3,w,x,y,tInChunk) = sum(j_cont_deposited%c(:,:,PFAS_AQ))
-
-                    me%output_water__j_contaminant_resuspended(1,w,x,y,tInChunk) = &
-                        sum(j_cont_resuspended%c(:,:,PFAS_AQ))
-                    me%output_water__j_contaminant_resuspended(2,w,x,y,tInChunk) = &
-                        sum(j_cont_resuspended%c(:,:,PFAS_SPM))
-                    me%output_water__j_contaminant_resuspended(3,w,x,y,tInChunk) = sum(j_cont_resuspended%c(:,:,PFAS_AQ))
+                    me%output_water__C_contaminant_attached(w,x,y,tInChunk) = C_attached
+                    me%output_water__j_contaminant_outflow(:,w,x,y,tInChunk) = phase_totals(j_cont_outflow)
+                    me%output_water__j_contaminant_deposited(:,w,x,y,tInChunk) = phase_totals(j_cont_deposited)
+                    me%output_water__j_contaminant_resuspended(:,w,x,y,tInChunk) = phase_totals(j_cont_resuspended)
 
                     me%output_water__m_spm(w,x,y,tInChunk) = sum(reach%m_spm)
                     me%output_water__j_contaminant_foam(w,x,y,tInChunk) = total_or_zero(reach%j_contaminant_foam)
@@ -284,49 +286,29 @@ module NetCDFOutputModule
                     me%output_water__flow(w,x,y,tInChunk)   = reach%Q%outflow / C%timeStep
 
                 else if (C%netCDFWriteMode == 'itr') then
-                    call me%nc__water__m_contaminant%setData( &
-                        [ sum(cont%c(:,:,PFAS_AQ)), &
-                        sum(cont%c(:,:,PFAS_SOL)), &
-                        sum(cont%c(:,:,PFAS_SPM)) ], start=[1, w, x, y, t])
-
-                    call me%nc__water__C_contaminant%setData(C_total, start=[w,x,y,t])
-                    call me%nc__water__C_contaminant_free%setData(sum(cont%get_free())/reach%volume, start=[w,x,y,t])
-                    call me%nc__water__C_contaminant_attached%setData(sum(cont%get_attached())/reach%volume, start=[w,x,y,t])
-
-                    call me%nc__water__j_contaminant_outflow%setData( &
-                        [ sum(j_cont_outflow%c(:,:,PFAS_AQ)), &
-                        sum(j_cont_outflow%c(:,:,PFAS_SOL)), &
-                        sum(j_cont_outflow%c(:,:,PFAS_SPM)) ], start=[1, w, x, y, t])
-
-                    call me%nc__water__j_contaminant_deposited%setData( &
-                        [ sum(j_cont_deposited%c(:,:,PFAS_AQ)), &
-                        sum(j_cont_deposited%c(:,:,PFAS_SOL)), &
-                        sum(j_cont_deposited%c(:,:,PFAS_SPM)) ], start=[1, w, x, y, t])
-
-                    call me%nc__water__j_contaminant_resuspended%setData( &
-                        [ sum(j_cont_resuspended%c(:,:,PFAS_AQ)), &
-                        sum(j_cont_resuspended%c(:,:,PFAS_SOL)), &
-                        sum(j_cont_resuspended%c(:,:,PFAS_SPM)) ], start=[1, w, x, y, t])
-
-                    call me%nc__water__m_spm%setData(sum(reach%m_spm), start=[w,x,y,t])
-                    call me%nc__water__j_contaminant_foam%setData( &
-                        total_or_zero(reach%j_contaminant_foam), start=[w,x,y,t])
-                    call me%nc__water__j_contaminant_atmosphere%setData( &
-                        total_or_zero(reach%j_contaminant_atmosphere), start=[w,x,y,t])
-                    call me%nc__water__C_spm%setData(sum(reach%C_spm), start=[w,x,y,t])
-
+                    call put(me%nc__water__m_contaminant, phase_totals(cont), [1, w, x, y, t])
+                    call put(me%nc__water__C_contaminant, C_total, [w, x, y, t])
+                    call put(me%nc__water__C_contaminant_free, C_dissolved, [w, x, y, t])
+                    call put(me%nc__water__C_contaminant_attached, C_attached, [w, x, y, t])
+                    call put(me%nc__water__j_contaminant_outflow, phase_totals(j_cont_outflow), [1, w, x, y, t])
+                    call put(me%nc__water__j_contaminant_deposited, phase_totals(j_cont_deposited), [1, w, x, y, t])
+                    call put(me%nc__water__j_contaminant_resuspended, phase_totals(j_cont_resuspended), [1, w, x, y, t])
+                    call put(me%nc__water__m_spm, sum(reach%m_spm), [w, x, y, t])
+                    call put(me%nc__water__j_contaminant_foam, total_or_zero(reach%j_contaminant_foam), [w, x, y, t])
+                    call put(me%nc__water__j_contaminant_atmosphere, total_or_zero(reach%j_contaminant_atmosphere), &
+                        [w, x, y, t])
+                    call put(me%nc__water__C_spm, sum(reach%C_spm), [w, x, y, t])
                     if (C%includeSedimentFluxes) then
-                        call me%nc__water__m_spm_erosion%setData(   sum(reach%j_spm%soilErosion),  start=[w,x,y,t])
-                        call me%nc__water__m_spm_deposited%setData( sum(reach%j_spm%deposition),   start=[w,x,y,t])
-                        call me%nc__water__m_spm_resuspended%setData(sum(reach%j_spm%resuspension),start=[w,x,y,t])
-                        call me%nc__water__m_spm_inflow%setData(    sum(reach%j_spm%inflow),       start=[w,x,y,t])
-                        call me%nc__water__m_spm_outflow%setData(   sum(reach%j_spm%outflow),      start=[w,x,y,t])
-                        call me%nc__water__m_spm_bank_erosion%setData(sum(reach%j_spm%bankErosion),start=[w,x,y,t])
+                        call put(me%nc__water__m_spm_erosion,      sum(reach%j_spm%soilErosion),  [w, x, y, t])
+                        call put(me%nc__water__m_spm_deposited,    sum(reach%j_spm%deposition),   [w, x, y, t])
+                        call put(me%nc__water__m_spm_resuspended,  sum(reach%j_spm%resuspension), [w, x, y, t])
+                        call put(me%nc__water__m_spm_inflow,       sum(reach%j_spm%inflow),       [w, x, y, t])
+                        call put(me%nc__water__m_spm_outflow,      sum(reach%j_spm%outflow),      [w, x, y, t])
+                        call put(me%nc__water__m_spm_bank_erosion, sum(reach%j_spm%bankErosion),  [w, x, y, t])
                     end if
-
-                    call me%nc__water__volume%setData(reach%volume, start=[w,x,y,t])
-                    call me%nc__water__depth%setData(divideCheckZero(reach%volume, reach%bedArea),   start=[w,x,y,t])
-                    call me%nc__water__flow%setData(reach%Q%outflow / C%timeStep, start=[w,x,y,t])
+                    call put(me%nc__water__volume, reach%volume, [w, x, y, t])
+                    call put(me%nc__water__depth, divideCheckZero(reach%volume, reach%bedArea), [w, x, y, t])
+                    call put(me%nc__water__flow, reach%Q%outflow / C%timeStep, [w, x, y, t])
                 end if
 
                 call cont%finalise()
@@ -337,7 +319,10 @@ module NetCDFOutputModule
         end do
     end subroutine
 
-    !> Update either the NetCDF file or write to the in-memory variables for this timestep 
+    !> Update either the NetCDF file or write to the in-memory variables for this timestep.
+    !! Bed pools are per unit bed area, so masses are multiplied by the bed area [kg].
+    !! Concentrations follow sediment_pec_units: 'kg/kg' = per kg of dry bed sediment
+    !! (as in the CSV output), otherwise per m3 of porewater.
     subroutine updateSedimentNetCDFOutput(me, t, tInChunk, x, y)
         class(NetCDFOutput) :: me               !! This NetCDFOutput instance
         integer             :: t                !! Current timestep in batch
@@ -345,282 +330,184 @@ module NetCDFOutputModule
         integer             :: x, y             !! Grid cell indices
         integer             :: w                !! Waterbody index
         integer             :: l                !! Sediment layer index
-        type(Contaminant)   :: cont             !! Contaminant object for total mass
-        type(Contaminant)   :: cont_buried      !! Contaminant object for buried mass
-        type(Contaminant)   :: layer_cont
-        real(dp)            :: C_total, C_dissolved
+        type(Contaminant)   :: cont, cont_buried, layer_cont
+        real(dp)            :: C_total, C_free, C_attached, basis, area
         real(dp)            :: C_contaminant_layers(C%nSedimentLayers)
-        type(Result)        :: r_create
+        real(dp)            :: m_active(PFAS_NPHASES)
         type(Result0D)      :: r
         character(len=256)  :: tr
-        real(dp)            :: sediment_volume  !! Total water volume in sediment layers
 
         tr = "NetCDFOutputModule%updateSediment"
 
-            ! Loop through the reaches in cell (x,y)
-            do w = 1, me%env%item%colGridCells(x,y)%item%nReaches
-
-                ! Guard: make sure 'w' fits the allocated 2nd dimension
+        do w = 1, me%env%item%colGridCells(x,y)%item%nReaches
             if (C%netCDFWriteMode == 'end') then
-                if (allocated(me%output_sediment__m_contaminant_total)) then
-                    if (w > ubound(me%output_sediment__m_contaminant_total, 2)) then
-                        stop "updateSedimentNetCDFOutput: w index exceeds allocated dimension"
-                    end if
-                end if
-            else
-                ! Optional: in iterative mode, check against the configured w-count
-                if (w > max(1, me%w_count)) then
-                    stop "updateSedimentNetCDFOutput (itr): w index exceeds w_count"
-                end if
+                if (w > ubound(me%output_sediment__m_contaminant_total, 2)) &
+                    stop "updateSedimentNetCDFOutput: w index exceeds allocated dimension"
+            else if (w > max(1, me%w_count)) then
+                stop "updateSedimentNetCDFOutput (itr): w index exceeds w_count"
             end if
 
             associate(reach => me%env%item%colGridCells(x,y)%item%colRiverReaches(w)%item, &
-                    sediment => me%env%item%colGridCells(x,y)%item%colRiverReaches(w)%item%bedSediment)
+                      sediment => me%env%item%colGridCells(x,y)%item%colRiverReaches(w)%item%bedSediment)
+                area = reach%bedArea
 
-                ! Init temporaries
-                r_create = cont%create();        if (r_create%hasCriticalError()) return
-                r_create = cont_buried%create(); if (r_create%hasCriticalError()) return
-
-                ! ---- total contaminant in sediment (all layers)
+                ! Total (all layers) and buried PFAS, per unit bed area [kg/m2]
                 r = sediment%get_m_contaminant()
-                if (r%hasCriticalError()) then
-                    call r%addToTrace(tr); call cont%finalise(); call cont_buried%finalise(); return
+                if (r%hasCriticalError() .or. .not. allocated(r%data)) then
+                    call r%addToTrace(tr); return
                 end if
                 select type (data => r%data)
                     type is (Contaminant); cont = data
-                    class default; call cont%finalise(); call cont_buried%finalise(); return
+                    class default; return
                 end select
-
-                sediment_volume = sum(sediment%V_w_by_layer())
-                if (sediment_volume <= C%epsilon) then
-                    call cont%finalise(); call cont_buried%finalise(); return
-                end if
-
-                r = cont%getConcentration(sediment_volume)
-                if (r%hasCriticalError() .or. .not. allocated(r%data)) then
-                    call r%addToTrace(tr); call cont%finalise(); call cont_buried%finalise(); return
-                end if
-                C_total     = r%getDataAsRealDP()
-                C_dissolved = sum(cont%c(:,:,PFAS_AQ)) / sediment_volume
-
-                ! ---- buried contaminant
                 r = sediment%get_m_contaminant_buried()
-                if (r%hasCriticalError()) then
-                    call r%addToTrace(tr); call cont%finalise(); call cont_buried%finalise(); return
+                if (r%hasCriticalError() .or. .not. allocated(r%data)) then
+                    call r%addToTrace(tr); return
                 end if
                 select type (data => r%data)
                     type is (Contaminant); cont_buried = data
-                    class default; call cont%finalise(); call cont_buried%finalise(); return
+                    class default; return
+                end select
+                ! Active bed = every pool except burial; active + buried = the mass-balance bed storage
+                r = sediment%get_m_contaminant_total()
+                if (r%hasCriticalError() .or. .not. allocated(r%data)) then
+                    call r%addToTrace(tr); return
+                end if
+                select type (data => r%data)
+                    type is (Contaminant); m_active = phase_totals(data) - phase_totals(cont_buried)
+                    class default; return
                 end select
 
-                ! ---- layer concentrations (kg/m3 water in pore space)
+                ! Concentration basis (per unit area, like the pools)
+                if (trim(C%sedimentPECUnits) == 'kg/kg') then
+                    basis = sediment%Mf_bed_all()
+                else
+                    basis = sum(sediment%V_w_by_layer())
+                end if
+                C_total = 0.0_dp; C_free = 0.0_dp; C_attached = 0.0_dp
+                if (basis > C%epsilon) then
+                    C_total = total_or_zero(cont) / basis
+                    C_free = sum(cont%get_phase(PFAS_AQ)) / basis
+                    C_attached = sum(cont%get_phase(PFAS_SOL)) / basis
+                end if
                 do l = 1, C%nSedimentLayers
+                    C_contaminant_layers(l) = 0.0_dp
                     r = sediment%get_m_contaminant_l(l)
-                    if (r%hasCriticalError() .or. .not. allocated(r%data)) then
-                        call r%addToTrace(tr); call cont%finalise(); call cont_buried%finalise(); return
-                    end if
+                    if (r%hasCriticalError() .or. .not. allocated(r%data)) cycle
                     select type (data => r%data)
                         type is (Contaminant); layer_cont = data
-                        class default; call cont%finalise(); call cont_buried%finalise(); return
+                        class default; cycle
                     end select
-                    r = layer_cont%getConcentration(sediment%colBedSedimentLayers(l)%item%V_w_layer())
-                    if (r%hasCriticalError() .or. .not. allocated(r%data)) then
-                        call r%addToTrace(tr); call cont%finalise(); call cont_buried%finalise(); call layer_cont%finalise(); return
+                    if (trim(C%sedimentPECUnits) == 'kg/kg') then
+                        basis = sediment%colBedSedimentLayers(l)%item%M_f_layer()
+                    else
+                        basis = sediment%colBedSedimentLayers(l)%item%V_w_layer()
                     end if
-                    C_contaminant_layers(l) = r%getDataAsRealDP()
-                    call layer_cont%finalise()
+                    if (basis > C%epsilon) C_contaminant_layers(l) = total_or_zero(layer_cont) / basis
                 end do
 
                 if (C%netCDFWriteMode == 'end') then
-                    ! ---------- FORM-FIRST ----------
-                    me%output_sediment__m_contaminant_total(PFAS_AQ,w,x,y,tInChunk) = sum(cont%c(:,:,PFAS_AQ))
-                    me%output_sediment__m_contaminant_total(PFAS_SOL,w,x,y,tInChunk) = sum(cont%c(:,:,PFAS_SOL))
-                    me%output_sediment__m_contaminant_total(PFAS_SPM,w,x,y,tInChunk) = sum(cont%c(:,:,PFAS_SPM))
-
-                    me%output_sediment__C_contaminant_total(w,x,y,tInChunk)   = C_total
-                    me%output_sediment__C_contaminant_free(w,x,y,tInChunk)    = sum(cont%get_free())    / sediment_volume
-                    me%output_sediment__C_contaminant_attached(w,x,y,tInChunk)= sum(cont%get_attached())/ sediment_volume
-
-                    me%output_sediment__C_contaminant_layers(1:C%nSedimentLayers, w, x, y, tInChunk) = C_contaminant_layers
-
-                    me%output_sediment__m_contaminant_buried(PFAS_AQ,w,x,y,tInChunk) = sum(cont_buried%c(:,:,PFAS_AQ))
-                    me%output_sediment__m_contaminant_buried(PFAS_SOL,w,x,y,tInChunk) = sum(cont_buried%c(:,:,PFAS_SOL))
-                    me%output_sediment__m_contaminant_buried(PFAS_SPM,w,x,y,tInChunk) = sum(cont_buried%c(:,:,PFAS_SPM))
-
-                    me%output_sediment__bed_area(w,x,y,tInChunk) = reach%bedArea
-                    me%output_sediment__mass(w,x,y,tInChunk)     = sediment%Mf_bed_all() * reach%bedArea
-
+                    me%output_sediment__m_contaminant_total(:,w,x,y,tInChunk) = m_active * area
+                    me%output_sediment__C_contaminant_total(w,x,y,tInChunk) = C_total
+                    me%output_sediment__C_contaminant_free(w,x,y,tInChunk) = C_free
+                    me%output_sediment__C_contaminant_attached(w,x,y,tInChunk) = C_attached
+                    me%output_sediment__C_contaminant_layers(:, w, x, y, tInChunk) = C_contaminant_layers
+                    me%output_sediment__m_contaminant_buried(:,w,x,y,tInChunk) = phase_totals(cont_buried) * area
+                    me%output_sediment__bed_area(w,x,y,tInChunk) = area
+                    me%output_sediment__mass(w,x,y,tInChunk) = sediment%Mf_bed_all() * area
                 else if (C%netCDFWriteMode == 'itr') then
-                    call me%nc__sediment__m_contaminant_total%setData( &
-                        [ sum(cont%c(:,:,PFAS_AQ)), &
-                        sum(cont%c(:,:,PFAS_SOL)), &
-                        sum(cont%c(:,:,PFAS_SPM)) ], start=[1,w,x,y,t])
-
-                    call me%nc__sediment__C_contaminant_total%setData(C_total, start=[w,x,y,t])
-                    call me%nc__sediment__C_contaminant_free%setData(   sum(cont%get_free())    / sediment_volume, start=[w,x,y,t])
-                    call me%nc__sediment__C_contaminant_attached%setData(sum(cont%get_attached())/ sediment_volume, start=[w,x,y,t])
-
-                    call me%nc__sediment__C_contaminant_layers%setData(C_contaminant_layers, start=[1,w,x,y,t])
-
-                    call me%nc__sediment__m_contaminant_buried%setData( &
-                        [ sum(cont_buried%c(:,:,PFAS_AQ)), &
-                        sum(cont_buried%c(:,:,PFAS_SOL)), &
-                        sum(cont_buried%c(:,:,PFAS_SPM)) ], start=[1,w,x,y,t])
-
-                    call me%nc__sediment__bed_area%setData(reach%bedArea, start=[w,x,y,t])
-                    call me%nc__sediment__mass%setData(sediment%Mf_bed_all() * reach%bedArea, start=[w,x,y,t])
+                    call put(me%nc__sediment__m_contaminant_total, m_active * area, [1, w, x, y, t])
+                    call put(me%nc__sediment__C_contaminant_total, C_total, [w, x, y, t])
+                    call put(me%nc__sediment__C_contaminant_free, C_free, [w, x, y, t])
+                    call put(me%nc__sediment__C_contaminant_attached, C_attached, [w, x, y, t])
+                    call put(me%nc__sediment__C_contaminant_layers, C_contaminant_layers, [1, w, x, y, t])
+                    call put(me%nc__sediment__m_contaminant_buried, phase_totals(cont_buried) * area, [1, w, x, y, t])
+                    call put(me%nc__sediment__bed_area, area, [w, x, y, t])
+                    call put(me%nc__sediment__mass, sediment%Mf_bed_all() * area, [w, x, y, t])
                 end if
-
-                call cont%finalise()
-                call cont_buried%finalise()
             end associate
         end do
     end subroutine
 
-    !> Update either the NetCDF file or the in-memory output variables on this time step
+    !> Update either the NetCDF file or the in-memory output variables on this time step.
+    !! Concentrations follow soil_pec_units: 'kg/kg' = per kg of dry soil (as in the
+    !! CSV output), otherwise per m3 of bulk soil.
     subroutine updateSoilNetCDFOutput(me, t, tInChunk, x, y)
         class(NetCDFOutput) :: me
         integer             :: t, tInChunk, x, y
         integer             :: p, l
-        type(Contaminant)   :: cont, cont_eroded, cont_buried
-        real(dp)            :: C_total, C_dissolved
+        type(Contaminant)   :: cont
+        real(dp)            :: basis, layer_basis, C_total, C_free, C_attached
         real(dp)            :: C_contaminant_layers(C%nSoilLayers)
         real(dp)            :: C_contaminant_free_layers(C%nSoilLayers)
         real(dp)            :: C_contaminant_attached_layers(C%nSoilLayers)
-        type(Result)        :: r_create
-        type(Result0D)      :: r
-        character(len=256)  :: tr
-        real(dp)            :: profile_volume
+        real(dp)            :: eroded(2)
+        logical             :: byMass
 
-        ! lower-bound aware indices (used when writing to in-memory arrays)
-        integer :: lb4(4), ix, iy, it
-        integer :: lbL(4), lbE(4), lbB(4)
-
-        tr = "NetCDFOutputModule%updateSoil"
-
+        byMass = trim(C%soilPECUnits) == 'kg/kg'
         do p = 1, me%env%item%colGridCells(x,y)%item%nSoilProfiles
             associate(profile => me%env%item%colGridCells(x,y)%item%colSoilProfiles(p)%item)
-
-                r_create = cont%create();        if (r_create%hasCriticalError()) return
-                r_create = cont_eroded%create(); if (r_create%hasCriticalError()) then; call cont%finalise(); return; end if
-                r_create = cont_buried%create(); if (r_create%hasCriticalError()) then
-                                                    call cont%finalise(); call cont_eroded%finalise(); return
-                                                end if
-
                 cont = profile%get_m_contaminant()
-
-                profile_volume = sum([(profile%colSoilLayers(l)%item%volume, l = 1, C%nSoilLayers)])
-                if (profile_volume <= C%epsilon) then
-                    call cont%finalise(); call cont_eroded%finalise(); call cont_buried%finalise(); return
-                end if
-
-                r = cont%getConcentration(profile_volume)
-                if (r%hasCriticalError() .or. .not. allocated(r%data)) then
-                    call r%addToTrace(tr)
-                    call cont%finalise(); call cont_eroded%finalise(); call cont_buried%finalise(); return
-                end if
-                C_total     = r%getDataAsRealDP()
-                C_dissolved = sum(cont%c(:,:,PFAS_AQ)) / profile_volume
-
-                cont_eroded = profile%m_contaminant_eroded
-                cont_buried = profile%m_contaminant_buried
-
+                basis = 0.0_dp
                 do l = 1, C%nSoilLayers
-                    r = profile%colSoilLayers(l)%item%m_contaminant%getConcentration( &
-                            profile%colSoilLayers(l)%item%volume)
-                    if (r%hasCriticalError() .or. .not. allocated(r%data)) then
-                        call r%addToTrace(tr)
-                        call cont%finalise(); call cont_eroded%finalise(); call cont_buried%finalise(); return
-                    end if
-                    C_contaminant_layers(l) = r%getDataAsRealDP()
-                    C_contaminant_free_layers(l)     = sum(profile%colSoilLayers(l)%item%m_contaminant%get_free())     &
-                                                    / profile%colSoilLayers(l)%item%volume
-                    C_contaminant_attached_layers(l) = sum(profile%colSoilLayers(l)%item%m_contaminant%get_attached()) &
-                                                    / profile%colSoilLayers(l)%item%volume
+                    associate (layer => profile%colSoilLayers(l)%item)
+                        layer_basis = layer%volume
+                        if (byMass) layer_basis = layer%volume * profile%bulkDensity
+                        basis = basis + layer_basis
+                        C_contaminant_layers(l) = 0.0_dp
+                        C_contaminant_free_layers(l) = 0.0_dp
+                        C_contaminant_attached_layers(l) = 0.0_dp
+                        if (layer_basis > C%epsilon) then
+                            C_contaminant_layers(l) = total_or_zero(layer%m_contaminant) / layer_basis
+                            C_contaminant_free_layers(l) = sum(layer%m_contaminant%get_phase(PFAS_AQ)) / layer_basis
+                            C_contaminant_attached_layers(l) = sum(layer%m_contaminant%get_phase(PFAS_SOL)) / layer_basis
+                        end if
+                    end associate
                 end do
+                C_total = 0.0_dp; C_free = 0.0_dp; C_attached = 0.0_dp
+                if (basis > C%epsilon) then
+                    C_total = total_or_zero(cont) / basis
+                    C_free = sum(cont%get_phase(PFAS_AQ)) / basis
+                    C_attached = sum(cont%get_phase(PFAS_SOL)) / basis
+                end if
+                ! Eroded PFAS: (dissolved, sorbed); the eroded package carries soil-sorbed PFAS
+                eroded = 0.0_dp
+                if (allocated(profile%m_contaminant_eroded%c)) eroded = &
+                    [sum(profile%m_contaminant_eroded%c(:,:,PFAS_AQ)), sum(profile%m_contaminant_eroded%c(:,:,PFAS_SOL))]
 
                 if (C%netCDFWriteMode == 'end') then
-                    ! --- compute LB-aware indices once ---
-                    lb4 = lbound(me%output_soil__m_contaminant_total)   ! (form, x, y, t)
-                    ix  = lb4(2) + x - 1
-                    iy  = lb4(3) + y - 1
-                    it  = lb4(4) + tInChunk - 1
-
-                    ! masses by form (form-first)
-                    me%output_soil__m_contaminant_total(lb4(1)    , ix, iy, it) = sum(cont%c(:,:,PFAS_AQ))
-                    me%output_soil__m_contaminant_total(lb4(1) + 1, ix, iy, it) = sum(cont%c(:,:,PFAS_SOL))
-                    me%output_soil__m_contaminant_total(lb4(1) + 2, ix, iy, it) = sum(cont%c(:,:,PFAS_AQ))
-
-                    ! total concentration
-                    me%output_soil__C_contaminant_total(ix, iy, it) = C_total
-
+                    me%output_soil__m_contaminant_total(:, x, y, tInChunk) = phase_totals(cont)
+                    me%output_soil__C_contaminant_total(x, y, tInChunk) = C_total
                     if (C%includeSoilStateBreakdown) then
-                        me%output_soil__C_contaminant_free(   ix, iy, it) = sum(cont%get_free())     / profile_volume
-                        me%output_soil__C_contaminant_attached(ix, iy, it) = sum(cont%get_attached()) / profile_volume
-
-                        lbL = lbound(me%output_soil__C_contaminant_free_layers)      ! (layer,x,y,t)
-                        me%output_soil__C_contaminant_free_layers(   lbL(1):lbL(1)+C%nSoilLayers-1, ix, iy, it) = &
-                            C_contaminant_free_layers
-
-                        lbL = lbound(me%output_soil__C_contaminant_attached_layers)  ! (layer,x,y,t)
-                        me%output_soil__C_contaminant_attached_layers(lbL(1):lbL(1)+C%nSoilLayers-1, ix, iy, it) = &
-                            C_contaminant_attached_layers
+                        me%output_soil__C_contaminant_free(x, y, tInChunk) = C_free
+                        me%output_soil__C_contaminant_attached(x, y, tInChunk) = C_attached
+                        me%output_soil__C_contaminant_free_layers(:, x, y, tInChunk) = C_contaminant_free_layers
+                        me%output_soil__C_contaminant_attached_layers(:, x, y, tInChunk) = C_contaminant_attached_layers
                     end if
-
-                    if (C%includeSoilLayerBreakdown) then
-                        lbL = lbound(me%output_soil__C_contaminant_layers)           ! (layer,x,y,t)
-                        me%output_soil__C_contaminant_layers(lbL(1):lbL(1)+C%nSoilLayers-1, ix, iy, it) = &
-                            C_contaminant_layers
-                    end if
-
+                    if (C%includeSoilLayerBreakdown) &
+                        me%output_soil__C_contaminant_layers(:, x, y, tInChunk) = C_contaminant_layers
                     if (C%includeSoilErosionYields) then
-                        me%output_soil__m_soil_eroded(ix, iy, it) = sum(profile%erodedSediment) * profile%area
-
-                        lbE = lbound(me%output_soil__m_contaminant_eroded)           ! (form=2,x,y,t)
-                        me%output_soil__m_contaminant_eroded(lbE(1)    , ix, iy, it) = sum(cont_eroded%c(:,:,PFAS_AQ))
-                        me%output_soil__m_contaminant_eroded(lbE(1) + 1, ix, iy, it) = sum(cont_eroded%c(:,:,PFAS_SOL))
+                        me%output_soil__m_soil_eroded(x, y, tInChunk) = sum(profile%erodedSediment) * profile%area
+                        me%output_soil__m_contaminant_eroded(:, x, y, tInChunk) = eroded
                     end if
-
-                    lbB = lbound(me%output_soil__m_contaminant_buried)               ! (form=3,x,y,t)
-                    me%output_soil__m_contaminant_buried(lbB(1)    , ix, iy, it) = sum(cont_buried%c(:,:,PFAS_AQ))
-                    me%output_soil__m_contaminant_buried(lbB(1) + 1, ix, iy, it) = sum(cont_buried%c(:,:,PFAS_SOL))
-                    me%output_soil__m_contaminant_buried(lbB(1) + 2, ix, iy, it) = sum(cont_buried%c(:,:,PFAS_AQ))
-
+                    me%output_soil__m_contaminant_buried(:, x, y, tInChunk) = phase_totals(profile%m_contaminant_buried)
                 else if (C%netCDFWriteMode == 'itr') then
-                    call me%nc__soil__m_contaminant_total%setData( &
-                        [ sum(cont%c(:,:,PFAS_AQ)), &
-                        sum(cont%c(:,:,PFAS_SOL)), &
-                        sum(cont%c(:,:,PFAS_SPM)) ], start=[1, x, y, t])
-
-                    call me%nc__soil__C_contaminant_total%setData(C_total, start=[x, y, t])
-
+                    call put(me%nc__soil__m_contaminant_total, phase_totals(cont), [1, x, y, t])
+                    call put(me%nc__soil__C_contaminant_total, C_total, [x, y, t])
                     if (C%includeSoilStateBreakdown) then
-                        call me%nc__soil__C_contaminant_free%setData(   sum(cont%get_free())    / profile_volume, start=[x,y,t])
-                        call me%nc__soil__C_contaminant_attached%setData(sum(cont%get_attached())/ profile_volume, start=[x,y,t])
-                        call me%nc__soil__C_contaminant_free_layers%setData(    C_contaminant_free_layers,     start=[1,x,y,t])
-                        call me%nc__soil__C_contaminant_attached_layers%setData(C_contaminant_attached_layers, start=[1,x,y,t])
+                        call put(me%nc__soil__C_contaminant_free, C_free, [x, y, t])
+                        call put(me%nc__soil__C_contaminant_attached, C_attached, [x, y, t])
+                        call put(me%nc__soil__C_contaminant_free_layers, C_contaminant_free_layers, [1, x, y, t])
+                        call put(me%nc__soil__C_contaminant_attached_layers, C_contaminant_attached_layers, [1, x, y, t])
                     end if
-
-                    if (C%includeSoilLayerBreakdown) then
-                        call me%nc__soil__C_contaminant_layers%setData(C_contaminant_layers, start=[1, x, y, t])
-                    end if
-
+                    if (C%includeSoilLayerBreakdown) &
+                        call put(me%nc__soil__C_contaminant_layers, C_contaminant_layers, [1, x, y, t])
                     if (C%includeSoilErosionYields) then
-                        call me%nc__soil__m_soil_eroded%setData(sum(profile%erodedSediment) * profile%area, start=[x, y, t])
-                        call me%nc__soil__m_contaminant_eroded%setData( &
-                            [ sum(cont_eroded%c(:,:,PFAS_AQ)), &
-                            sum(cont_eroded%c(:,:,PFAS_SOL)) ], start=[1, x, y, t])
+                        call put(me%nc__soil__m_soil_eroded, sum(profile%erodedSediment) * profile%area, [x, y, t])
+                        call put(me%nc__soil__m_contaminant_eroded, eroded, [1, x, y, t])
                     end if
-
-                    call me%nc__soil__m_contaminant_buried%setData( &
-                        [ sum(cont_buried%c(:,:,PFAS_AQ)), &
-                        sum(cont_buried%c(:,:,PFAS_SOL)), &
-                        sum(cont_buried%c(:,:,PFAS_SPM)) ], start=[1, x, y, t])
+                    call put(me%nc__soil__m_contaminant_buried, phase_totals(profile%m_contaminant_buried), [1, x, y, t])
                 end if
-
-                call cont%finalise()
-                call cont_eroded%finalise()
-                call cont_buried%finalise()
             end associate
         end do
     end subroutine
@@ -668,7 +555,7 @@ module NetCDFOutputModule
         call var%setData(t)
 
         ! x, y coordinates (unchanged; trim attributes)
-        var = me%nc%setVariable('x', 'i32', [me%x_dim])
+        var = me%nc%setVariable('x', 'i32', xy_first([me%x_dim]))
         call var%setAttribute('units', 'm')
         call var%setAttribute('standard_name', 'projection_x_coordinate')
         call var%setAttribute('axis', 'X')
@@ -685,11 +572,13 @@ module NetCDFOutputModule
             waterbodyType = 2
         elsewhere (.not. DATASET%isEstuary .and. .not. DATASET%gridMask .and. DATASET%nWaterbodies > 0)
             waterbodyType = 1
-        elsewhere
+        elsewhere (.not. DATASET%gridMask)
             waterbodyType = 0
+        elsewhere
+            waterbodyType = nf90_fill_int      ! outside the model domain
         end where
 
-        me%nc__water__waterbody_type = me%nc%setVariable('water__waterbody_type', 'i32', [me%x_dim, me%y_dim])
+        me%nc__water__waterbody_type = me%nc%setVariable('water__waterbody_type', 'i32', xy_first([me%x_dim, me%y_dim]))
         call me%nc__water__waterbody_type%setAttribute('long_name', 'waterbody type (0 land, 1 river, 2 estuary)')
         call me%nc__water__waterbody_type%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__waterbody_type%setAttribute('_FillValue', nf90_fill_int)
@@ -709,74 +598,74 @@ module NetCDFOutputModule
 
         me%contaminant_form_dim = me%nc%setDimension('pfas_phase', PFAS_NPHASES)
         me%nc__water__m_contaminant = me%nc%setVariable('water__m_contaminant', 'f64', &
-            [me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__m_contaminant%setAttribute('units', 'kg')
         call me%nc__water__m_contaminant%setAttribute &
         ('long_name', 'PFAS mass in surface water by phase (AQ,SOL,SPM,AWI,FOAM,AIR)')
         call me%nc__water__m_contaminant%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__m_contaminant%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__C_contaminant = me%nc%setVariable('water__C_contaminant', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__C_contaminant%setAttribute('units', 'kg/m3')
         call me%nc__water__C_contaminant%setAttribute('long_name', 'Total concentration of contaminant in surface water')
         call me%nc__water__C_contaminant%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__C_contaminant%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__C_contaminant_free = me%nc%setVariable('water__C_contaminant_free', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__C_contaminant_free%setAttribute('units', 'kg/m3')
         call me%nc__water__C_contaminant_free%setAttribute('long_name', &
         'Concentration of aqueous PFAS in surface water')
         call me%nc__water__C_contaminant_free%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__C_contaminant_free%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__C_contaminant_attached = me%nc%setVariable('water__C_contaminant_attached', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__C_contaminant_attached%setAttribute('units', 'kg/m3')
         call me%nc__water__C_contaminant_attached%setAttribute('long_name', &
         'Concentration of solid/sorbed PFAS in surface water')
         call me%nc__water__C_contaminant_attached%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__C_contaminant_attached%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__j_contaminant_outflow = me%nc%setVariable('water__j_contaminant_outflow', 'f64', &
-            [me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim])
-        call me%nc__water__j_contaminant_outflow%setAttribute('units', 'kg')
+            xy_first([me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
+        call me%nc__water__j_contaminant_outflow%setAttribute('units', 'kg/timestep')
         call me%nc__water__j_contaminant_outflow%setAttribute('long_name', &
         'Mass of contaminant outflowing downstream')
         call me%nc__water__j_contaminant_outflow%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__j_contaminant_outflow%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__j_contaminant_deposited = me%nc%setVariable('water__j_contaminant_deposited', 'f64', &
-            [me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim])
-        call me%nc__water__j_contaminant_deposited%setAttribute('units', 'kg')
+            xy_first([me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
+        call me%nc__water__j_contaminant_deposited%setAttribute('units', 'kg/timestep')
         call me%nc__water__j_contaminant_deposited%setAttribute('long_name', &
-        'Mass of contaminant deposited to bed sediment')
+        'PFAS deposited to bed sediment (SPM slot: settling; AQ slot: diffusion into the bed); negative = to bed')
         call me%nc__water__j_contaminant_deposited%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__j_contaminant_deposited%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__j_contaminant_resuspended = me%nc%setVariable('water__j_contaminant_resuspended', 'f64', &
-            [me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim])
-        call me%nc__water__j_contaminant_resuspended%setAttribute('units', 'kg')
+            xy_first([me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
+        call me%nc__water__j_contaminant_resuspended%setAttribute('units', 'kg/timestep')
         call me%nc__water__j_contaminant_resuspended%setAttribute('long_name', &
         'Mass of contaminant resuspended from bed sediment')
         call me%nc__water__j_contaminant_resuspended%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__j_contaminant_resuspended%setAttribute('_FillValue', nf90_fill_double)
-        me%nc__water__m_spm = me%nc%setVariable('water__m_spm', 'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+        me%nc__water__m_spm = me%nc%setVariable('water__m_spm', 'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__m_spm%setAttribute('units', 'kg')
         call me%nc__water__m_spm%setAttribute('long_name', &
         'Mass of suspended particulate matter in surface water')
         call me%nc__water__m_spm%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__m_spm%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__j_contaminant_foam = me%nc%setVariable('water__j_contaminant_foam', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__j_contaminant_foam%setAttribute('units', 'kg/timestep')
         call me%nc__water__j_contaminant_foam%setAttribute('long_name', &
             'PFAS exported from the water surface (air-water interface) to foam; negative = loss')
         call me%nc__water__j_contaminant_foam%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__j_contaminant_foam%setAttribute('_FillValue', nf90_fill_double)
         me%nc__water__j_contaminant_atmosphere = me%nc%setVariable('water__j_contaminant_atmosphere', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__j_contaminant_atmosphere%setAttribute('units', 'kg/timestep')
         call me%nc__water__j_contaminant_atmosphere%setAttribute('long_name', &
             'PFAS lost to the atmosphere by volatilisation and sea-spray aerosol; negative = loss')
         call me%nc__water__j_contaminant_atmosphere%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__j_contaminant_atmosphere%setAttribute('_FillValue', nf90_fill_double)
-        me%nc__water__C_spm = me%nc%setVariable('water__C_spm', 'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+        me%nc__water__C_spm = me%nc%setVariable('water__C_spm', 'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__C_spm%setAttribute('units', 'kg/m3')
         call me%nc__water__C_spm%setAttribute('long_name', &
         'Concentration of suspended particulate matter in surface water')
@@ -784,60 +673,60 @@ module NetCDFOutputModule
         call me%nc__water__C_spm%setAttribute('_FillValue', nf90_fill_double)
         if (C%includeSedimentFluxes) then
             me%nc__water__m_spm_erosion = me%nc%setVariable('water__m_spm_erosion', &
-            'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__water__m_spm_erosion%setAttribute('units', 'kg')
             call me%nc__water__m_spm_erosion%setAttribute('long_name', &
             'Mass of suspended particulate matter from soil erosion')
             call me%nc__water__m_spm_erosion%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__water__m_spm_erosion%setAttribute('_FillValue', nf90_fill_double)
             me%nc__water__m_spm_deposited = me%nc%setVariable('water__m_spm_deposited', &
-            'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__water__m_spm_deposited%setAttribute('units', 'kg')
             call me%nc__water__m_spm_deposited%setAttribute('long_name', &
             'Mass of suspended particulate matter deposited to bed sediment')
             call me%nc__water__m_spm_deposited%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__water__m_spm_deposited%setAttribute('_FillValue', nf90_fill_double)
             me%nc__water__m_spm_resuspended = me%nc%setVariable('water__m_spm_resuspended', &
-            'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__water__m_spm_resuspended%setAttribute('units', 'kg')
             call me%nc__water__m_spm_resuspended%setAttribute('long_name', &
             'Mass of suspended particulate matter resuspended from bed sediment')
             call me%nc__water__m_spm_resuspended%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__water__m_spm_resuspended%setAttribute('_FillValue', nf90_fill_double)
             me%nc__water__m_spm_inflow = me%nc%setVariable('water__m_spm_inflow', &
-            'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__water__m_spm_inflow%setAttribute('units', 'kg')
             call me%nc__water__m_spm_inflow%setAttribute('long_name', &
             'Mass of suspended particulate matter inflowing from upstream')
             call me%nc__water__m_spm_inflow%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__water__m_spm_inflow%setAttribute('_FillValue', nf90_fill_double)
             me%nc__water__m_spm_outflow = me%nc%setVariable('water__m_spm_outflow', &
-            'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__water__m_spm_outflow%setAttribute('units', 'kg')
             call me%nc__water__m_spm_outflow%setAttribute('long_name', &
             'Mass of suspended particulate matter outflowing downstream')
             call me%nc__water__m_spm_outflow%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__water__m_spm_outflow%setAttribute('_FillValue', nf90_fill_double)
             me%nc__water__m_spm_bank_erosion = me%nc%setVariable('water__m_spm_bank_erosion', &
-            'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__water__m_spm_bank_erosion%setAttribute('units', 'kg')
             call me%nc__water__m_spm_bank_erosion%setAttribute('long_name', &
             'Mass of suspended particulate matter from bank erosion')
             call me%nc__water__m_spm_bank_erosion%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__water__m_spm_bank_erosion%setAttribute('_FillValue', nf90_fill_double)
         end if
-        me%nc__water__volume = me%nc%setVariable('water__volume', 'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+        me%nc__water__volume = me%nc%setVariable('water__volume', 'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__volume%setAttribute('units', 'm3')
         call me%nc__water__volume%setAttribute('long_name', 'Volume of water')
         call me%nc__water__volume%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__volume%setAttribute('_FillValue', nf90_fill_double)
-        me%nc__water__depth = me%nc%setVariable('water__depth', 'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+        me%nc__water__depth = me%nc%setVariable('water__depth', 'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__depth%setAttribute('units', 'm')
         call me%nc__water__depth%setAttribute('standard_name', 'depth')
         call me%nc__water__depth%setAttribute('long_name', 'Depth of water')
         call me%nc__water__depth%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__water__depth%setAttribute('_FillValue', nf90_fill_double)
-        me%nc__water__flow = me%nc%setVariable('water__flow', 'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+        me%nc__water__flow = me%nc%setVariable('water__flow', 'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__water__flow%setAttribute('units', 'm3/s')
         call me%nc__water__flow%setAttribute('standard_name', 'water_volume_transport_in_river_channel')
         call me%nc__water__flow%setAttribute('long_name', 'Flow of water')
@@ -850,53 +739,53 @@ module NetCDFOutputModule
         class(NetCDFOutput) :: me
 
         me%nc__sediment__m_contaminant_total = me%nc%setVariable('sediment__m_contaminant_total', 'f64', &
-            [me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__sediment__m_contaminant_total%setAttribute('units', 'kg')
         call me%nc__sediment__m_contaminant_total%setAttribute('long_name', &
-        'PFAS mass in sediment by phase (AQ,SOL,SPM,AWI,FOAM,AIR)')
+        'PFAS mass in the active bed sediment by phase (layers plus deposit and resuspension pools, excluding buried)')
         call me%nc__sediment__m_contaminant_total%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__sediment__m_contaminant_total%setAttribute('_FillValue', nf90_fill_double)
         me%nc__sediment__C_contaminant_total = me%nc%setVariable('sediment__C_contaminant_total', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
-        call me%nc__sediment__C_contaminant_total%setAttribute('units', 'kg/kg')
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
+        call me%nc__sediment__C_contaminant_total%setAttribute('units', trim(C%sedimentPECUnits))
         call me%nc__sediment__C_contaminant_total%setAttribute('long_name', &
-        'Total mass concentration of contaminant across all sediment layers')
+        'Total PFAS concentration in bed sediment (all layers) (per kg dry sediment, or per m3 porewater, per sediment_pec_units)')
         call me%nc__sediment__C_contaminant_total%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__sediment__C_contaminant_total%setAttribute('_FillValue', nf90_fill_double)
         me%nc__sediment__C_contaminant_free = me%nc%setVariable('sediment__C_contaminant_free', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
-        call me%nc__sediment__C_contaminant_free%setAttribute('units', 'kg/kg')
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
+        call me%nc__sediment__C_contaminant_free%setAttribute('units', trim(C%sedimentPECUnits))
         call me%nc__sediment__C_contaminant_free%setAttribute('long_name', &
-        'Mass concentration of free pristine contaminant in sediment')
+        'Porewater (dissolved) PFAS concentration in bed sediment (per kg dry sediment, or per m3 porewater, per sediment_pec_units)')
         call me%nc__sediment__C_contaminant_free%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__sediment__C_contaminant_free%setAttribute('_FillValue', nf90_fill_double)
         me%nc__sediment__C_contaminant_attached = me%nc%setVariable('sediment__C_contaminant_attached', 'f64', &
-            [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
-        call me%nc__sediment__C_contaminant_attached%setAttribute('units', 'kg/kg')
+            xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
+        call me%nc__sediment__C_contaminant_attached%setAttribute('units', trim(C%sedimentPECUnits))
         call me%nc__sediment__C_contaminant_attached%setAttribute('long_name', &
-        'Mass concentration of attached contaminant in sediment')
+        'Sediment-sorbed PFAS concentration in bed sediment (per kg dry sediment, or per m3 porewater, per sediment_pec_units)')
         call me%nc__sediment__C_contaminant_attached%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__sediment__C_contaminant_attached%setAttribute('_FillValue', nf90_fill_double)
         me%nc__sediment__C_contaminant_layers = me%nc%setVariable('sediment__C_contaminant_layers', 'f64', &
-            [me%sed_l_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim])
-        call me%nc__sediment__C_contaminant_layers%setAttribute('units', 'kg/kg')
+            xy_first([me%sed_l_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
+        call me%nc__sediment__C_contaminant_layers%setAttribute('units', trim(C%sedimentPECUnits))
         call me%nc__sediment__C_contaminant_layers%setAttribute('long_name', &
-        'Total mass concentration of contaminant by sediment layer')
+        'Total PFAS concentration by bed sediment layer (per kg dry sediment, or per m3 porewater, per sediment_pec_units)')
         call me%nc__sediment__C_contaminant_layers%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__sediment__C_contaminant_layers%setAttribute('_FillValue', nf90_fill_double)
         me%nc__sediment__m_contaminant_buried = me%nc%setVariable('sediment__m_contaminant_buried', 'f64', &
-            [me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%contaminant_form_dim, me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__sediment__m_contaminant_buried%setAttribute('units', 'kg')
         call me%nc__sediment__m_contaminant_buried%setAttribute('long_name', &
-        'Mass of contaminant buried from sediment')
+        'PFAS buried below the active bed sediment, cumulative since the start of the run')
         call me%nc__sediment__m_contaminant_buried%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__sediment__m_contaminant_buried%setAttribute('_FillValue', nf90_fill_double)
-        me%nc__sediment__bed_area = me%nc%setVariable('sediment__bed_area', 'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+        me%nc__sediment__bed_area = me%nc%setVariable('sediment__bed_area', 'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__sediment__bed_area%setAttribute('units', 'm2')
         call me%nc__sediment__bed_area%setAttribute('long_name', 'Surface area of bed sediment')
         call me%nc__sediment__bed_area%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__sediment__bed_area%setAttribute('_FillValue', nf90_fill_double)
-        me%nc__sediment__mass = me%nc%setVariable('sediment__mass', 'f64', [me%w_dim, me%x_dim, me%y_dim, me%t_dim])
+        me%nc__sediment__mass = me%nc%setVariable('sediment__mass', 'f64', xy_first([me%w_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__sediment__mass%setAttribute('units', 'kg')
         call me%nc__sediment__mass%setAttribute('long_name', 'Mass of fine sediment in bed sediment')
         call me%nc__sediment__mass%setAttribute('grid_mapping', 'spatial_ref')
@@ -912,38 +801,44 @@ module NetCDFOutputModule
 
         ! -----------------------------
         ! Land-use category (argmax over categories)
-        ! INPUT shape: DATASET%landUse(l, y, x)
         ! OUTPUT shape: (x, y) integer category index
         ! -----------------------------
         integer, parameter        :: i4 = selected_int_kind(9)
-        integer                   :: nx, ny, ncat, ix, iy, k, kmax
+        integer                   :: nx, ny, ix, iy, k
+        character(len=23), parameter :: landUseNames(12) = [character(len=23) :: 'urban_no_soil', &
+            'urban_parks_leisure', 'urban_industrial_soil', 'urban_green_residential', 'arable', 'grassland', &
+            'deciduous', 'coniferous', 'heathland', 'water', 'desert', 'other']
         integer(i4), allocatable  :: land_use_idx(:,:)
         integer, parameter :: sp = kind(1.0)
         real(sp), allocatable :: bd(:,:)
-        real(sp), allocatable :: bd_transposed(:,:)
-        integer :: i, j, ny_in, nx_in
 
         nx   = DATASET%gridShape(1)
         ny   = DATASET%gridShape(2)
-        ncat = size(DATASET%landUse, 1)
 
+        ! The dominant land use the soil model assigned to each cell (SoilProfile). The
+        ! input 'land_use' variable is not read by the model at present, so this shows
+        ! what was actually simulated; cells outside the model domain are fill.
         allocate(land_use_idx(nx, ny))
-        land_use_idx = 0_i4
-
+        land_use_idx = nf90_fill_int
         do iy = 1, ny
             do ix = 1, nx
-                kmax = 1
-                do k = 2, ncat
-                    if (DATASET%landUse(k, iy, ix) > DATASET%landUse(kmax, iy, ix)) kmax = k
-                end do
-                land_use_idx(ix, iy) = int(kmax, kind=i4)
+                if (DATASET%gridMask(ix, iy)) cycle
+                if (.not. associated(me%env%item%colGridCells(ix, iy)%item)) cycle
+                associate (cell => me%env%item%colGridCells(ix, iy)%item)
+                    if (cell%nSoilProfiles < 1 .or. .not. allocated(cell%colSoilProfiles)) cycle
+                    if (.not. allocated(cell%colSoilProfiles(1)%item)) cycle
+                    k = findloc(landUseNames, trim(cell%colSoilProfiles(1)%item%dominantLandUseName), dim=1)
+                    if (k == 0) k = 12
+                    land_use_idx(ix, iy) = int(k, kind=i4)
+                end associate
             end do
         end do
 
-        me%nc__soil__land_use = me%nc%setVariable('land_use', 'i32', [me%x_dim, me%y_dim])
+        me%nc__soil__land_use = me%nc%setVariable('land_use', 'i32', xy_first([me%x_dim, me%y_dim]))
         call me%nc__soil__land_use%setAttribute('units', '-')
         call me%nc__soil__land_use%setAttribute('long_name', 'Land use')
         call me%nc__soil__land_use%setAttribute('grid_mapping', 'spatial_ref')
+        call me%nc__soil__land_use%setAttribute('_FillValue', nf90_fill_int)
         call me%nc__soil__land_use%setAttribute('category_lookup', '1: urban_no_soil. 2: urban_parks_leisure. ' // &
                                                 '3: urban_industrial_soil. 4: urban_green_residential. 5: arable. ' // &
                                                 '6: grassland. 7: deciduous. 8: coniferous. 9: heathland. 10: water. ' // &
@@ -955,7 +850,7 @@ module NetCDFOutputModule
         ! Mass & concentration (unchanged)
         ! -----------------------------
         me%nc__soil__m_contaminant_total = me%nc%setVariable('soil__m_contaminant_total', 'f64', &
-            [me%contaminant_form_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%contaminant_form_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__soil__m_contaminant_total%setAttribute('units', 'kg')
         call me%nc__soil__m_contaminant_total%setAttribute('long_name', &
             'Mass of contaminant in soil (AQ, SOL, SPM, AWI, FOAM, AIR)')
@@ -963,7 +858,7 @@ module NetCDFOutputModule
         call me%nc__soil__m_contaminant_total%setAttribute('_FillValue', nf90_fill_double)
 
         me%nc__soil__C_contaminant_total = me%nc%setVariable('soil__C_contaminant_total', 'f64', &
-            [me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__soil__C_contaminant_total%setAttribute('units', C%soilPECUnits)
         call me%nc__soil__C_contaminant_total%setAttribute('long_name', 'Total concentration of contaminant in soil')
         call me%nc__soil__C_contaminant_total%setAttribute('grid_mapping', 'spatial_ref')
@@ -971,28 +866,28 @@ module NetCDFOutputModule
 
         if (C%includeSoilStateBreakdown) then
             me%nc__soil__C_contaminant_free = me%nc%setVariable('soil__C_contaminant_free', 'f64', &
-                [me%x_dim, me%y_dim, me%t_dim])
+                xy_first([me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__soil__C_contaminant_free%setAttribute('units', C%soilPECUnits)
             call me%nc__soil__C_contaminant_free%setAttribute('long_name', 'Concentration of aqueous PFAS in soil')
             call me%nc__soil__C_contaminant_free%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__soil__C_contaminant_free%setAttribute('_FillValue', nf90_fill_double)
 
             me%nc__soil__C_contaminant_attached = me%nc%setVariable('soil__C_contaminant_attached', 'f64', &
-                [me%x_dim, me%y_dim, me%t_dim])
+                xy_first([me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__soil__C_contaminant_attached%setAttribute('units', C%soilPECUnits)
             call me%nc__soil__C_contaminant_attached%setAttribute('long_name', 'Concentration of solid/sorbed PFAS in soil')
             call me%nc__soil__C_contaminant_attached%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__soil__C_contaminant_attached%setAttribute('_FillValue', nf90_fill_double)
 
             me%nc__soil__C_contaminant_free_layers = me%nc%setVariable('soil__C_contaminant_free_layers', 'f64', &
-                [me%soil_l_dim, me%x_dim, me%y_dim, me%t_dim])
+                xy_first([me%soil_l_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__soil__C_contaminant_free_layers%setAttribute('units', C%soilPECUnits)
             call me%nc__soil__C_contaminant_free_layers%setAttribute('long_name', 'Concentration of aqueous PFAS by soil layer')
             call me%nc__soil__C_contaminant_free_layers%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__soil__C_contaminant_free_layers%setAttribute('_FillValue', nf90_fill_double)
 
             me%nc__soil__C_contaminant_attached_layers = me%nc%setVariable('soil__C_contaminant_attached_layers', 'f64', &
-                [me%soil_l_dim, me%x_dim, me%y_dim, me%t_dim])
+                xy_first([me%soil_l_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__soil__C_contaminant_attached_layers%setAttribute('units', C%soilPECUnits)
             call me%nc__soil__C_contaminant_attached_layers%setAttribute('long_name', &
             'Concentration of solid/sorbed PFAS by soil layer')
@@ -1002,14 +897,14 @@ module NetCDFOutputModule
 
         if (C%includeSoilLayerBreakdown) then
             me%nc__soil__C_contaminant_layers = me%nc%setVariable('soil__C_contaminant_layers', 'f64', &
-                [me%soil_l_dim, me%x_dim, me%y_dim, me%t_dim])
+                xy_first([me%soil_l_dim, me%x_dim, me%y_dim, me%t_dim]))
             call me%nc__soil__C_contaminant_layers%setAttribute('units', C%soilPECUnits)
             call me%nc__soil__C_contaminant_layers%setAttribute('long_name', 'Total concentration of contaminant by soil layer')
             call me%nc__soil__C_contaminant_layers%setAttribute('grid_mapping', 'spatial_ref')
             call me%nc__soil__C_contaminant_layers%setAttribute('_FillValue', nf90_fill_double)
         end if
 
-        me%nc__soil__m_soil_eroded = me%nc%setVariable('soil__m_soil_eroded', 'f64', [me%x_dim, me%y_dim, me%t_dim])
+        me%nc__soil__m_soil_eroded = me%nc%setVariable('soil__m_soil_eroded', 'f64', xy_first([me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__soil__m_soil_eroded%setAttribute('units', 'kg')
         call me%nc__soil__m_soil_eroded%setAttribute('long_name', 'Mass of soil eroded')
         call me%nc__soil__m_soil_eroded%setAttribute('grid_mapping', 'spatial_ref')
@@ -1018,50 +913,38 @@ module NetCDFOutputModule
         eroded_contaminant_form_dim = me%nc%setDimension('pfas_eroded_phase', 2)
 
         me%nc__soil__m_contaminant_eroded = me%nc%setVariable('soil__m_contaminant_eroded', 'f64', &
-            [eroded_contaminant_form_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([eroded_contaminant_form_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__soil__m_contaminant_eroded%setAttribute('units', 'kg')
         call me%nc__soil__m_contaminant_eroded%setAttribute('long_name', &
-        'Mass of contaminant eroded from soil (free, attached)')
+        'Mass of PFAS eroded from soil (dissolved, sorbed)')
         call me%nc__soil__m_contaminant_eroded%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__soil__m_contaminant_eroded%setAttribute('_FillValue', nf90_fill_double)
 
         me%nc__soil__m_contaminant_buried = me%nc%setVariable('soil__m_contaminant_buried', 'f64', &
-            [me%contaminant_form_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([me%contaminant_form_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__soil__m_contaminant_buried%setAttribute('units', 'kg')
         call me%nc__soil__m_contaminant_buried%setAttribute('long_name', 'Mass of contaminant buried from soil')
         call me%nc__soil__m_contaminant_buried%setAttribute('grid_mapping', 'spatial_ref')
         call me%nc__soil__m_contaminant_buried%setAttribute('_FillValue', nf90_fill_double)
 
-        ! -----------------------------
-        ! Bulk density (INPUT is real(4) :: soilBulkDensity(y,x))
-        ! Define NetCDF var with (y,x) to match memory layout, write as f32, and sanitize.
-        ! -----------------------------
-        ny_in = size(DATASET%soilBulkDensity, 1)
-        nx_in = size(DATASET%soilBulkDensity, 2)
-
-        ! Transposing soil bulk density back to (x,y) so that the order in the NetCDF file
-        ! is (y,x)
-
-        ! NetCDF var dims match the array order (y, x)
-        me%nc__soil__bulk_density = me%nc%setVariable('soil__bulk_density', 'f32', [me%x_dim, me%y_dim])
+        ! DATASET%soilBulkDensity is stored (y, x); written as (x, y) in memory, i.e. (y, x)
+        ! in the file. Cells outside the model domain, or without a valid value, are fill.
+        me%nc__soil__bulk_density = me%nc%setVariable('soil__bulk_density', 'f32', xy_first([me%x_dim, me%y_dim]))
         call me%nc__soil__bulk_density%setAttribute('units', 'kg/m3')
         call me%nc__soil__bulk_density%setAttribute('long_name', 'Bulk density of the soil')
         call me%nc__soil__bulk_density%setAttribute('grid_mapping', 'spatial_ref')
-
-        allocate(bd(nx_in, ny_in))
-        allocate(bd_transposed(ny_in, nx_in))
-        bd = real(DATASET%soilBulkDensity, kind=sp)
-
-        do j = 1, nx_in
-            do i = 1, ny_in
-                if (.not. ieee_is_finite(bd(i,j))) bd(i,j) = 0.0_sp
-                if (bd(i,j) < 0.0_sp)            bd(i,j) = 0.0_sp
-                if (abs(bd(i,j)) < 1.0e-30_sp)   bd(i,j) = 0.0_sp   ! squash denormals
+        call me%nc__soil__bulk_density%setAttribute('_FillValue', nf90_fill_float)
+        allocate(bd(nx, ny))
+        bd = nf90_fill_float
+        do iy = 1, ny
+            do ix = 1, nx
+                if (DATASET%gridMask(ix, iy)) cycle
+                if (iy > size(DATASET%soilBulkDensity, 1) .or. ix > size(DATASET%soilBulkDensity, 2)) cycle
+                if (ieee_is_finite(DATASET%soilBulkDensity(iy, ix)) .and. DATASET%soilBulkDensity(iy, ix) > 0.0 &
+                    .and. DATASET%soilBulkDensity(iy, ix) < 1.0e30) bd(ix, iy) = real(DATASET%soilBulkDensity(iy, ix), sp)
             end do
         end do
-
-        bd_transposed = transpose(bd)
-        call me%nc__soil__bulk_density%setData(bd_transposed)
+        call me%nc__soil__bulk_density%setData(bd)
     end subroutine
 
     subroutine createDimensionsNetCDFOutput(me)
@@ -1096,7 +979,7 @@ module NetCDFOutputModule
         allocate(me%output_water__waterbody_type(1:nx, 1:ny))
         me%output_water__waterbody_type = nf90_fill_double
 
-        allocate(me%output_water__m_contaminant(1:3, 1:nw, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_water__m_contaminant(1:PFAS_NPHASES, 1:nw, 1:nx, 1:ny, 1:nt))
         me%output_water__m_contaminant = nf90_fill_double
 
         allocate(me%output_water__C_contaminant(1:nw, 1:nx, 1:ny, 1:nt))
@@ -1108,13 +991,13 @@ module NetCDFOutputModule
         allocate(me%output_water__C_contaminant_attached(1:nw, 1:nx, 1:ny, 1:nt))
         me%output_water__C_contaminant_attached = nf90_fill_double
 
-        allocate(me%output_water__j_contaminant_outflow(1:3, 1:nw, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_water__j_contaminant_outflow(1:PFAS_NPHASES, 1:nw, 1:nx, 1:ny, 1:nt))
         me%output_water__j_contaminant_outflow = nf90_fill_double
 
-        allocate(me%output_water__j_contaminant_deposited(1:3, 1:nw, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_water__j_contaminant_deposited(1:PFAS_NPHASES, 1:nw, 1:nx, 1:ny, 1:nt))
         me%output_water__j_contaminant_deposited = nf90_fill_double
 
-        allocate(me%output_water__j_contaminant_resuspended(1:3, 1:nw, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_water__j_contaminant_resuspended(1:PFAS_NPHASES, 1:nw, 1:nx, 1:ny, 1:nt))
         me%output_water__j_contaminant_resuspended = nf90_fill_double
 
         allocate(me%output_water__m_spm(1:nw, 1:nx, 1:ny, 1:nt))
@@ -1159,7 +1042,7 @@ module NetCDFOutputModule
         ! --------------------------
         ! SEDIMENT (form-first; layers-first)
         ! --------------------------
-        allocate(me%output_sediment__m_contaminant_total(1:3, 1:nw, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_sediment__m_contaminant_total(1:PFAS_NPHASES, 1:nw, 1:nx, 1:ny, 1:nt))
         me%output_sediment__m_contaminant_total = nf90_fill_double
 
         allocate(me%output_sediment__C_contaminant_total(1:nw, 1:nx, 1:ny, 1:nt))
@@ -1174,7 +1057,7 @@ module NetCDFOutputModule
         allocate(me%output_sediment__C_contaminant_layers(1:nld, 1:nw, 1:nx, 1:ny, 1:nt))
         me%output_sediment__C_contaminant_layers = nf90_fill_double
 
-        allocate(me%output_sediment__m_contaminant_buried(1:3, 1:nw, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_sediment__m_contaminant_buried(1:PFAS_NPHASES, 1:nw, 1:nx, 1:ny, 1:nt))
         me%output_sediment__m_contaminant_buried = nf90_fill_double
 
         allocate(me%output_sediment__bed_area(1:nw, 1:nx, 1:ny, 1:nt))
@@ -1183,14 +1066,159 @@ module NetCDFOutputModule
         allocate(me%output_sediment__mass(1:nw, 1:nx, 1:ny, 1:nt))
         me%output_sediment__mass = nf90_fill_double
 
+        call me%allocateSoilBiota(k)
+    end subroutine
+
+    !> Reallocate output variable memory for a new chunk. This subroutine should
+    !! only be called if we're writing to the NetCDF file, in write-at-end mode
+    !! and at the start of a new chunk, so be sure of that when calling it
+    subroutine newChunkNetCDFOutput(me, k)
+        class(NetCDFOutput) :: me       !! This NetCDF output class
+        integer             :: k        !! This chunk index
+        ! Allocate the variables. They should have been deallocated at the end of the previous chunk
+        call me%allocateVariables(k)
+    end subroutine
+
+    !> Write the output variables to the NetCDF file. This subroutine should be called
+    !! at the end of a chunk if we're in write-at-end mode and writing to a NetCDF file.
+    !! Arrays held as (..., x, y, t) are reordered to the file's (x, y, ..., t) order.
+    subroutine finaliseChunkNetCDFOutput(me, tStart)
+        class(NetCDFOutput) :: me
+        integer             :: tStart
+
+        call me%nc__water__m_contaminant%setData(xy_first_data(me%output_water__m_contaminant), start=[1,1,1,1,tStart])
+        call me%nc__water__C_contaminant%setData(xy_first_data(me%output_water__C_contaminant), start=[1,1,1,tStart])
+        call me%nc__water__C_contaminant_free%setData(xy_first_data(me%output_water__C_contaminant_free), &
+            start=[1,1,1,tStart])
+        call me%nc__water__C_contaminant_attached%setData(xy_first_data(me%output_water__C_contaminant_attached), &
+            start=[1,1,1,tStart])
+        call me%nc__water__j_contaminant_outflow%setData(xy_first_data(me%output_water__j_contaminant_outflow), &
+            start=[1,1,1,1,tStart])
+        call me%nc__water__j_contaminant_deposited%setData(xy_first_data(me%output_water__j_contaminant_deposited), &
+            start=[1,1,1,1,tStart])
+        call me%nc__water__j_contaminant_resuspended%setData(xy_first_data(me%output_water__j_contaminant_resuspended), &
+            start=[1,1,1,1,tStart])
+        call me%nc__water__m_spm%setData(xy_first_data(me%output_water__m_spm), start=[1,1,1,tStart])
+        call me%nc__water__j_contaminant_foam%setData(xy_first_data(me%output_water__j_contaminant_foam), &
+            start=[1,1,1,tStart])
+        call me%nc__water__j_contaminant_atmosphere%setData(xy_first_data(me%output_water__j_contaminant_atmosphere), &
+            start=[1,1,1,tStart])
+        call me%nc__water__C_spm%setData(xy_first_data(me%output_water__C_spm), start=[1,1,1,tStart])
+        if (C%includeSedimentFluxes) then
+            call me%nc__water__m_spm_erosion%setData(xy_first_data(me%output_water__m_spm_erosion), start=[1,1,1,tStart])
+            call me%nc__water__m_spm_deposited%setData(xy_first_data(me%output_water__m_spm_deposition), &
+                start=[1,1,1,tStart])
+            call me%nc__water__m_spm_resuspended%setData(xy_first_data(me%output_water__m_spm_resuspended), &
+                start=[1,1,1,tStart])
+            call me%nc__water__m_spm_inflow%setData(xy_first_data(me%output_water__m_spm_inflow), start=[1,1,1,tStart])
+            call me%nc__water__m_spm_outflow%setData(xy_first_data(me%output_water__m_spm_outflow), start=[1,1,1,tStart])
+            call me%nc__water__m_spm_bank_erosion%setData(xy_first_data(me%output_water__m_spm_bank_erosion), &
+                start=[1,1,1,tStart])
+        end if
+        call me%nc__water__volume%setData(xy_first_data(me%output_water__volume), start=[1,1,1,tStart])
+        call me%nc__water__depth%setData(xy_first_data(me%output_water__depth), start=[1,1,1,tStart])
+        call me%nc__water__flow%setData(xy_first_data(me%output_water__flow), start=[1,1,1,tStart])
+
+        call me%nc__sediment__m_contaminant_total%setData(xy_first_data(me%output_sediment__m_contaminant_total), &
+            start=[1,1,1,1,tStart])
+        call me%nc__sediment__C_contaminant_total%setData(xy_first_data(me%output_sediment__C_contaminant_total), &
+            start=[1,1,1,tStart])
+        call me%nc__sediment__C_contaminant_free%setData(xy_first_data(me%output_sediment__C_contaminant_free), &
+            start=[1,1,1,tStart])
+        call me%nc__sediment__C_contaminant_attached%setData(xy_first_data(me%output_sediment__C_contaminant_attached), &
+            start=[1,1,1,tStart])
+        call me%nc__sediment__C_contaminant_layers%setData(xy_first_data(me%output_sediment__C_contaminant_layers), &
+            start=[1,1,1,1,tStart])
+        call me%nc__sediment__m_contaminant_buried%setData(xy_first_data(me%output_sediment__m_contaminant_buried), &
+            start=[1,1,1,1,tStart])
+        call me%nc__sediment__bed_area%setData(xy_first_data(me%output_sediment__bed_area), start=[1,1,1,tStart])
+        call me%nc__sediment__mass%setData(xy_first_data(me%output_sediment__mass), start=[1,1,1,tStart])
+
+        call me%writeSoilBiotaChunk(tStart)
+
+        if (allocated(me%output_water__waterbody_type))        deallocate(me%output_water__waterbody_type)
+        if (allocated(me%output_water__m_contaminant))         deallocate(me%output_water__m_contaminant)
+        if (allocated(me%output_water__C_contaminant))         deallocate(me%output_water__C_contaminant)
+        if (allocated(me%output_water__C_contaminant_free))    deallocate(me%output_water__C_contaminant_free)
+        if (allocated(me%output_water__C_contaminant_attached))deallocate(me%output_water__C_contaminant_attached)
+        if (allocated(me%output_water__j_contaminant_outflow)) deallocate(me%output_water__j_contaminant_outflow)
+        if (allocated(me%output_water__j_contaminant_deposited))deallocate(me%output_water__j_contaminant_deposited)
+        if (allocated(me%output_water__j_contaminant_resuspended))deallocate(me%output_water__j_contaminant_resuspended)
+        if (allocated(me%output_water__m_spm))                 deallocate(me%output_water__m_spm)
+        if (allocated(me%output_water__j_contaminant_foam))    deallocate(me%output_water__j_contaminant_foam)
+        if (allocated(me%output_water__j_contaminant_atmosphere)) deallocate(me%output_water__j_contaminant_atmosphere)
+        if (allocated(me%output_water__C_spm))                 deallocate(me%output_water__C_spm)
+        if (allocated(me%output_water__m_spm_erosion))         deallocate(me%output_water__m_spm_erosion)
+        if (allocated(me%output_water__m_spm_deposition))      deallocate(me%output_water__m_spm_deposition)
+        if (allocated(me%output_water__m_spm_resuspended))     deallocate(me%output_water__m_spm_resuspended)
+        if (allocated(me%output_water__m_spm_inflow))          deallocate(me%output_water__m_spm_inflow)
+        if (allocated(me%output_water__m_spm_outflow))         deallocate(me%output_water__m_spm_outflow)
+        if (allocated(me%output_water__m_spm_bank_erosion))    deallocate(me%output_water__m_spm_bank_erosion)
+        if (allocated(me%output_water__volume))                deallocate(me%output_water__volume)
+        if (allocated(me%output_water__depth))                 deallocate(me%output_water__depth)
+        if (allocated(me%output_water__flow))                  deallocate(me%output_water__flow)
+        if (allocated(me%output_sediment__m_contaminant_total))deallocate(me%output_sediment__m_contaminant_total)
+        if (allocated(me%output_sediment__C_contaminant_total))deallocate(me%output_sediment__C_contaminant_total)
+        if (allocated(me%output_sediment__C_contaminant_free)) deallocate(me%output_sediment__C_contaminant_free)
+        if (allocated(me%output_sediment__C_contaminant_attached))deallocate(me%output_sediment__C_contaminant_attached)
+        if (allocated(me%output_sediment__C_contaminant_layers))deallocate(me%output_sediment__C_contaminant_layers)
+        if (allocated(me%output_sediment__m_contaminant_buried))deallocate(me%output_sediment__m_contaminant_buried)
+        if (allocated(me%output_sediment__bed_area))           deallocate(me%output_sediment__bed_area)
+        if (allocated(me%output_sediment__mass))               deallocate(me%output_sediment__mass)
+        call me%deallocateSoilBiota()
+    end subroutine
+
+    !> Write the grid-cell soil and the biota output chunks (shared by the per-waterbody
+    !! and the aggregated output), reordered to the file's (x, y, ..., t) order.
+    subroutine writeSoilBiotaChunkNetCDFOutput(me, tStart)
+        class(NetCDFOutput) :: me
+        integer             :: tStart
+        call me%nc__soil__m_contaminant_total%setData(xy_first_data(me%output_soil__m_contaminant_total), &
+            start=[1,1,1,tStart])
+        call me%nc__soil__C_contaminant_total%setData(me%output_soil__C_contaminant_total, start=[1,1,tStart])
+        if (allocated(me%output_soil__C_contaminant_free)) then
+            call me%nc__soil__C_contaminant_free%setData(me%output_soil__C_contaminant_free, start=[1,1,tStart])
+            call me%nc__soil__C_contaminant_attached%setData(me%output_soil__C_contaminant_attached, start=[1,1,tStart])
+            call me%nc__soil__C_contaminant_free_layers%setData(xy_first_data(me%output_soil__C_contaminant_free_layers), &
+                start=[1,1,1,tStart])
+            call me%nc__soil__C_contaminant_attached_layers%setData( &
+                xy_first_data(me%output_soil__C_contaminant_attached_layers), start=[1,1,1,tStart])
+        end if
+        if (allocated(me%output_soil__C_contaminant_layers)) then
+            call me%nc__soil__C_contaminant_layers%setData(xy_first_data(me%output_soil__C_contaminant_layers), &
+                start=[1,1,1,tStart])
+        end if
+        if (allocated(me%output_soil__m_soil_eroded)) then
+            call me%nc__soil__m_soil_eroded%setData(me%output_soil__m_soil_eroded, start=[1,1,tStart])
+            call me%nc__soil__m_contaminant_eroded%setData(xy_first_data(me%output_soil__m_contaminant_eroded), &
+                start=[1,1,1,tStart])
+        end if
+        call me%nc__soil__m_contaminant_buried%setData(xy_first_data(me%output_soil__m_contaminant_buried), &
+            start=[1,1,1,tStart])
+        if (allocated(me%output_biota__C_active)) then
+            call me%nc__biota__C_active%setData(xy_first_data(me%output_biota__C_active), start=[1,1,1,1,tStart])
+            call me%nc__biota__C_stored%setData(xy_first_data(me%output_biota__C_stored), start=[1,1,1,1,tStart])
+        end if
+    end subroutine
+
+    !> Allocate the grid-cell soil and the biota chunk arrays, filled with the NetCDF
+    !! fill value (shared by the per-waterbody and the aggregated output)
+    subroutine allocateSoilBiotaNetCDFOutput(me, k)
+        class(NetCDFOutput) :: me
+        integer             :: k
+        integer             :: nx, ny, nt, nls
+        nx  = DATASET%gridShape(1)
+        ny  = DATASET%gridShape(2)
+        nt  = C%batchNTimesteps(k)
+        nls = C%nSoilLayers
+        call me%deallocateSoilBiota()
         ! --------------------------
         ! SOIL (form-first; layers-first)
         ! --------------------------
         allocate(me%output_soil__land_use(1:nx, 1:ny))
         me%output_soil__land_use = nf90_fill_double
 
-        ! *** THIS WAS THE ISSUE: ensure (form, x, y, t) ***
-        allocate(me%output_soil__m_contaminant_total(1:3, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_soil__m_contaminant_total(1:PFAS_NPHASES, 1:nx, 1:ny, 1:nt))
         me%output_soil__m_contaminant_total = nf90_fill_double
 
         allocate(me%output_soil__C_contaminant_total(1:nx, 1:ny, 1:nt))
@@ -1223,7 +1251,7 @@ module NetCDFOutputModule
             me%output_soil__m_contaminant_eroded = nf90_fill_double
         end if
 
-        allocate(me%output_soil__m_contaminant_buried(1:3, 1:nx, 1:ny, 1:nt))
+        allocate(me%output_soil__m_contaminant_buried(1:PFAS_NPHASES, 1:nx, 1:ny, 1:nt))
         me%output_soil__m_contaminant_buried = nf90_fill_double
 
         allocate(me%output_soil__bulk_density(1:nx, 1:ny))
@@ -1238,100 +1266,9 @@ module NetCDFOutputModule
         end if
     end subroutine
 
-    !> Reallocate output variable memory for a new chunk. This subroutine should
-    !! only be called if we're writing to the NetCDF file, in write-at-end mode
-    !! and at the start of a new chunk, so be sure of that when calling it
-    subroutine newChunkNetCDFOutput(me, k)
-        class(NetCDFOutput) :: me       !! This NetCDF output class
-        integer             :: k        !! This chunk index
-        ! Allocate the variables. They should have been deallocated at the end of the previous chunk
-        call me%allocateVariables(k)
-    end subroutine
-
-    !> Write the output variables to the NetCDF file. This subroutine should be called
-    !! at the end of a chunk if we're in write-at-end mode and writing to a NetCDF file
-    subroutine finaliseChunkNetCDFOutput(me, tStart)
+    !> Deallocate the soil and biota chunk arrays
+    subroutine deallocateSoilBiotaNetCDFOutput(me)
         class(NetCDFOutput) :: me
-        integer             :: tStart
-
-        call me%nc__water__m_contaminant%setData(       me%output_water__m_contaminant,       start=[1,1,1,1,tStart])
-        call me%nc__water__C_contaminant%setData(       me%output_water__C_contaminant,       start=[1,1,1,tStart])
-        call me%nc__water__j_contaminant_outflow%setData(me%output_water__j_contaminant_outflow,start=[1,1,1,1,tStart])
-        call me%nc__water__j_contaminant_deposited%setData(me%output_water__j_contaminant_deposited,start=[1,1,1,1,tStart])
-        call me%nc__water__j_contaminant_resuspended%setData(me%output_water__j_contaminant_resuspended,start=[1,1,1,1,tStart])
-        call me%nc__water__m_spm%setData(               me%output_water__m_spm,               start=[1,1,1,tStart])
-        call me%nc__water__j_contaminant_foam%setData(me%output_water__j_contaminant_foam, start=[1,1,1,tStart])
-        call me%nc__water__j_contaminant_atmosphere%setData(me%output_water__j_contaminant_atmosphere, &
-            start=[1,1,1,tStart])
-        call me%nc__water__C_spm%setData(               me%output_water__C_spm,               start=[1,1,1,tStart])
-
-        if (C%includeSedimentFluxes) then
-            call me%nc__water__m_spm_erosion%setData(   me%output_water__m_spm_erosion,       start=[1,1,1,tStart])
-            call me%nc__water__m_spm_deposited%setData( me%output_water__m_spm_deposition,    start=[1,1,1,tStart])
-            call me%nc__water__m_spm_resuspended%setData(me%output_water__m_spm_resuspended,  start=[1,1,1,tStart])
-            call me%nc__water__m_spm_inflow%setData(    me%output_water__m_spm_inflow,        start=[1,1,1,tStart])
-            call me%nc__water__m_spm_outflow%setData(   me%output_water__m_spm_outflow,       start=[1,1,1,tStart])
-            call me%nc__water__m_spm_bank_erosion%setData(me%output_water__m_spm_bank_erosion,start=[1,1,1,tStart])
-        end if
-
-        call me%nc__water__volume%setData(              me%output_water__volume,              start=[1,1,1,tStart])
-        call me%nc__water__depth%setData(               me%output_water__depth,               start=[1,1,1,tStart])
-        call me%nc__water__flow%setData(                me%output_water__flow,                start=[1,1,1,tStart])
-
-        call me%nc__sediment__m_contaminant_total%setData(me%output_sediment__m_contaminant_total, start=[1,1,1,1,tStart])
-        call me%nc__sediment__C_contaminant_total%setData(me%output_sediment__C_contaminant_total, start=[1,1,1,tStart])
-
-        ! *** FIXED: 5D var, so 5 indices in start ***
-        call me%nc__sediment__C_contaminant_layers%setData(me%output_sediment__C_contaminant_layers, start=[1,1,1,1,tStart])
-
-        call me%nc__sediment__m_contaminant_buried%setData(me%output_sediment__m_contaminant_buried, start=[1,1,1,1,tStart])
-        call me%nc__sediment__bed_area%setData(           me%output_sediment__bed_area,           start=[1,1,1,tStart])
-        call me%nc__sediment__mass%setData(               me%output_sediment__mass,               start=[1,1,1,tStart])
-
-        call me%nc__soil__m_contaminant_total%setData( me%output_soil__m_contaminant_total, start=[1,1,1,tStart])
-        call me%nc__soil__C_contaminant_total%setData( me%output_soil__C_contaminant_total, start=[1,1,tStart])
-
-        if (allocated(me%output_soil__C_contaminant_layers)) then
-            call me%nc__soil__C_contaminant_layers%setData(me%output_soil__C_contaminant_layers, start=[1,1,1,tStart])
-        end if
-        if (allocated(me%output_soil__m_soil_eroded)) then
-            call me%nc__soil__m_soil_eroded%setData(     me%output_soil__m_soil_eroded,     start=[1,1,tStart])
-            call me%nc__soil__m_contaminant_eroded%setData(me%output_soil__m_contaminant_eroded, start=[1,1,1,tStart])
-        end if
-        call me%nc__soil__m_contaminant_buried%setData(me%output_soil__m_contaminant_buried, start=[1,1,1,tStart])
-
-        ! deallocations unchanged...
-        if (allocated(me%output_water__waterbody_type))        deallocate(me%output_water__waterbody_type)
-        if (allocated(me%output_water__m_contaminant))         deallocate(me%output_water__m_contaminant)
-        if (allocated(me%output_water__C_contaminant))         deallocate(me%output_water__C_contaminant)
-        if (allocated(me%output_water__C_contaminant_free))    deallocate(me%output_water__C_contaminant_free)
-        if (allocated(me%output_water__C_contaminant_attached))deallocate(me%output_water__C_contaminant_attached)
-        if (allocated(me%output_water__j_contaminant_outflow)) deallocate(me%output_water__j_contaminant_outflow)
-        if (allocated(me%output_water__j_contaminant_deposited))deallocate(me%output_water__j_contaminant_deposited)
-        if (allocated(me%output_water__j_contaminant_resuspended))deallocate(me%output_water__j_contaminant_resuspended)
-        if (allocated(me%output_water__m_spm))                 deallocate(me%output_water__m_spm)
-        if (allocated(me%output_water__j_contaminant_foam)) deallocate(me%output_water__j_contaminant_foam)
-        if (allocated(me%output_water__j_contaminant_atmosphere)) deallocate(me%output_water__j_contaminant_atmosphere)
-        if (allocated(me%output_water__C_spm))                 deallocate(me%output_water__C_spm)
-        if (allocated(me%output_water__m_spm_erosion))         deallocate(me%output_water__m_spm_erosion)
-        if (allocated(me%output_water__m_spm_deposition))      deallocate(me%output_water__m_spm_deposition)
-        if (allocated(me%output_water__m_spm_resuspended))     deallocate(me%output_water__m_spm_resuspended)
-        if (allocated(me%output_water__m_spm_inflow))          deallocate(me%output_water__m_spm_inflow)
-        if (allocated(me%output_water__m_spm_outflow))         deallocate(me%output_water__m_spm_outflow)
-        if (allocated(me%output_water__m_spm_bank_erosion))    deallocate(me%output_water__m_spm_bank_erosion)
-        if (allocated(me%output_water__volume))                deallocate(me%output_water__volume)
-        if (allocated(me%output_water__depth))                 deallocate(me%output_water__depth)
-        if (allocated(me%output_water__flow))                  deallocate(me%output_water__flow)
-
-        if (allocated(me%output_sediment__m_contaminant_total))deallocate(me%output_sediment__m_contaminant_total)
-        if (allocated(me%output_sediment__C_contaminant_total))deallocate(me%output_sediment__C_contaminant_total)
-        if (allocated(me%output_sediment__C_contaminant_free)) deallocate(me%output_sediment__C_contaminant_free)
-        if (allocated(me%output_sediment__C_contaminant_attached))deallocate(me%output_sediment__C_contaminant_attached)
-        if (allocated(me%output_sediment__C_contaminant_layers))deallocate(me%output_sediment__C_contaminant_layers)
-        if (allocated(me%output_sediment__m_contaminant_buried))deallocate(me%output_sediment__m_contaminant_buried)
-        if (allocated(me%output_sediment__bed_area))          deallocate(me%output_sediment__bed_area)
-        if (allocated(me%output_sediment__mass))              deallocate(me%output_sediment__mass)
-
         if (allocated(me%output_soil__land_use))              deallocate(me%output_soil__land_use)
         if (allocated(me%output_soil__m_contaminant_total))   deallocate(me%output_soil__m_contaminant_total)
         if (allocated(me%output_soil__C_contaminant_total))   deallocate(me%output_soil__C_contaminant_total)
@@ -1344,7 +1281,6 @@ module NetCDFOutputModule
         if (allocated(me%output_soil__m_contaminant_eroded))  deallocate(me%output_soil__m_contaminant_eroded)
         if (allocated(me%output_soil__m_contaminant_buried))  deallocate(me%output_soil__m_contaminant_buried)
         if (allocated(me%output_soil__bulk_density))          deallocate(me%output_soil__bulk_density)
-
         if (allocated(me%output_biota__C_active)) deallocate(me%output_biota__C_active)
         if (allocated(me%output_biota__C_stored)) deallocate(me%output_biota__C_stored)
     end subroutine
@@ -1367,7 +1303,7 @@ module NetCDFOutputModule
 
         ! C_active: [species, biota, x, y, t]
         me%nc__biota__C_active = me%nc%setVariable('biota__C_active', 'f64', &
-            [species_dim, biota_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([species_dim, biota_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__biota__C_active%setAttribute('units', 'kg/kg dw')
         call me%nc__biota__C_active%setAttribute('long_name', &
             'Active PFAS body burden in biota, indexed by PFAS species')
@@ -1376,7 +1312,7 @@ module NetCDFOutputModule
 
         ! C_stored: [species, biota, x, y, t]
         me%nc__biota__C_stored = me%nc%setVariable('biota__C_stored', 'f64', &
-            [species_dim, biota_dim, me%x_dim, me%y_dim, me%t_dim])
+            xy_first([species_dim, biota_dim, me%x_dim, me%y_dim, me%t_dim]))
         call me%nc__biota__C_stored%setAttribute('units', 'kg/kg dw')
         call me%nc__biota__C_stored%setAttribute('long_name', &
             'Stored PFAS body burden in biota, indexed by PFAS species')
@@ -1409,9 +1345,9 @@ module NetCDFOutputModule
                                     me%output_biota__C_stored(s, bidx, x, y, tInChunk) = bio%C_stored(s)
                             else if (C%netCDFWriteMode == 'itr') then
                                 if (s <= size(bio%C_active)) &
-                                    call me%nc__biota__C_active%setData(bio%C_active(s), start=[s, bidx, x, y, t])
+                                    call put(me%nc__biota__C_active, bio%C_active(s), [s, bidx, x, y, t])
                                 if (s <= size(bio%C_stored)) &
-                                    call me%nc__biota__C_stored%setData(bio%C_stored(s), start=[s, bidx, x, y, t])
+                                    call put(me%nc__biota__C_stored, bio%C_stored(s), [s, bidx, x, y, t])
                             end if
                         end do
                     end associate
@@ -1428,5 +1364,114 @@ module NetCDFOutputModule
         m = 0.0_dp
         if (allocated(cont%c)) m = sum(cont%c)
     end function
+
+    !> PFAS mass per phase (AQ, SOL, SPM, AWI, FOAM, AIR), summed over species and
+    !! forms; zero where the object is unallocated
+    function phase_totals(cont) result(v)
+        type(Contaminant), intent(in) :: cont
+        real(dp) :: v(PFAS_NPHASES)
+        integer :: ph
+        v = 0.0_dp
+        if (.not. allocated(cont%c)) return
+        do ph = 1, min(PFAS_NPHASES, size(cont%c, 3))
+            v(ph) = sum(cont%c(:,:,ph))
+        end do
+    end function
+
+    !> A variable's dimensions with x and y moved to the front of the (Fortran-order)
+    !! list, the others kept in order. NetCDF lists dimensions in reverse, so in the
+    !! file x and y come LAST, e.g. (t, pfas_phase, y, x), which is the layout GIS
+    !! tools and map viewers read as a map.
+    function xy_first(dims) result(out)
+        type(NcDimension), intent(in) :: dims(:)
+        type(NcDimension) :: out(size(dims))
+        integer :: i, n
+        n = 0
+        do i = 1, size(dims)
+            if (trim(dims(i)%getName()) == 'x') then
+                n = n + 1; out(n) = dims(i)
+            end if
+        end do
+        do i = 1, size(dims)
+            if (trim(dims(i)%getName()) == 'y') then
+                n = n + 1; out(n) = dims(i)
+            end if
+        end do
+        do i = 1, size(dims)
+            if (trim(dims(i)%getName()) /= 'x' .and. trim(dims(i)%getName()) /= 'y') then
+                n = n + 1; out(n) = dims(i)
+            end if
+        end do
+    end function
+
+    !> An in-memory chunk (a, x, y, t) reordered to (x, y, a, t), matching xy_first
+    function xy_first_4(arr) result(out)
+        real(dp), intent(in) :: arr(:,:,:,:)
+        real(dp), allocatable :: out(:,:,:,:)
+        integer :: i, ix, iy, it
+        allocate(out(size(arr,2), size(arr,3), size(arr,1), size(arr,4)))
+        do it = 1, size(arr,4)
+            do i = 1, size(arr,1)
+                do iy = 1, size(arr,3)
+                    do ix = 1, size(arr,2)
+                        out(ix, iy, i, it) = arr(i, ix, iy, it)
+                    end do
+                end do
+            end do
+        end do
+    end function
+
+    !> An in-memory chunk (a, b, x, y, t) reordered to (x, y, a, b, t), matching xy_first
+    function xy_first_5(arr) result(out)
+        real(dp), intent(in) :: arr(:,:,:,:,:)
+        real(dp), allocatable :: out(:,:,:,:,:)
+        integer :: i, j, ix, iy, it
+        allocate(out(size(arr,3), size(arr,4), size(arr,1), size(arr,2), size(arr,5)))
+        do it = 1, size(arr,5)
+            do j = 1, size(arr,2)
+                do i = 1, size(arr,1)
+                    do iy = 1, size(arr,4)
+                        do ix = 1, size(arr,3)
+                            out(ix, iy, i, j, it) = arr(i, j, ix, iy, it)
+                        end do
+                    end do
+                end do
+            end do
+        end do
+    end function
+
+    !> Start (or count) indices given in the in-memory order (..., x, y, t), reordered
+    !! to the file's order (x, y, ..., t)
+    pure function xy_index(idx) result(out)
+        integer, intent(in) :: idx(:)
+        integer :: out(size(idx))
+        integer :: n
+        n = size(idx)
+        if (n < 3) then
+            out = idx
+        else
+            out = [idx(n-2), idx(n-1), idx(1:n-3), idx(n)]
+        end if
+    end function
+
+    !> 'itr' mode: write one value at start (given in the in-memory order)
+    subroutine put_scalar(var, value, start)
+        type(NcVariable), intent(in) :: var
+        real(dp), intent(in) :: value
+        integer, intent(in) :: start(:)
+        call var%setData(value, start=xy_index(start))
+    end subroutine
+
+    !> 'itr' mode: write a vector along the first non-spatial dimension at start
+    !! (given in the in-memory order, with 1 for that dimension)
+    subroutine put_vector(var, values, start)
+        type(NcVariable), intent(in) :: var
+        real(dp), intent(in) :: values(:)
+        integer, intent(in) :: start(:)
+        integer :: cnt(size(start))
+        cnt = 1
+        cnt(1) = size(values)
+        call var%setData(values, start=xy_index(start), cnt=xy_index(cnt))
+    end subroutine
 
 end module

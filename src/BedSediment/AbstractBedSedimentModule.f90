@@ -10,6 +10,8 @@ module AbstractBedSedimentModule
     use ContaminantModule
     use DataInputModule, only: DATASET
     use Spoof
+    use LoggerModule, only: LOGR
+    use UtilModule, only: str
     implicit none                                                    ! force declaration of all variables
     !> Type definition for polymorphic `BedSedimentLayer` container,
     !! which stores a polymorphic class(BedSedimentLayer) in derived
@@ -34,6 +36,7 @@ module AbstractBedSedimentModule
         ! Contaminants
         type(Contaminant), allocatable :: m_contaminant(:)                     !! Contaminant objects for deposition, resuspension, layers 1 to N, and burial
         real(dp) :: pfasArea = 0.0_dp                                           !! Bed area the per-area PFAS pools currently refer to [m2]
+        integer, allocatable :: nStripped(:)                                    !! Displacements this time step in which resuspension took all bed sediment of a size class
         real(dp), allocatable :: A_pfas(:,:)                                    !! PFAS transfer matrix (layers + 3)^2, delta_sed aggregated over size classes by sediment mass
     contains
         procedure(createBedSediment), deferred :: create            ! constructor method
@@ -70,6 +73,7 @@ module AbstractBedSedimentModule
         procedure :: get_C_pfas_layer_sorbed_byMass
         procedure :: update_pfas => update_pfas_bed
         procedure :: set_area => set_area_bed
+        procedure :: report_stripped => report_stripped_bed
         procedure :: finalise => finaliseBedSediment
     end type
 
@@ -990,6 +994,29 @@ module AbstractBedSedimentModule
         end if
         me%pfasArea = newArea
     end subroutine set_area_bed
+
+    !> Write one log line for the displacements of this time step in which the
+    !! resuspension demand took all bed sediment of a size class, then reset the counts.
+    !! This replaces a warning per displacement, which wrote millions of identical log
+    !! lines per run. Call once per time step, after the displacement loop.
+    subroutine report_stripped_bed(me, ref, t, nDisp)
+        class(AbstractBedSediment), intent(inout) :: me
+        character(len=*), intent(in) :: ref     !! Water body reference, for the message
+        integer, intent(in) :: t                !! Time step index
+        integer, intent(in) :: nDisp            !! Number of displacements in this time step
+        character(len=:), allocatable :: msg
+        integer :: s
+        if (.not. allocated(me%nStripped)) return
+        if (all(me%nStripped == 0)) return
+        msg = "Warning: " // trim(ref) // " on timestep #" // trim(str(t)) // &
+              ": all bed sediment of a size class resuspended (size class: displacements, of " // &
+              trim(str(nDisp)) // "):"
+        do s = 1, size(me%nStripped)
+            if (me%nStripped(s) > 0) msg = msg // " " // trim(str(s)) // ": " // trim(str(me%nStripped(s)))
+        end do
+        call LOGR%toFile(msg)
+        me%nStripped = 0
+    end subroutine report_stripped_bed
 
     !> PFAS processes within the bed over one time step, after the sediment
     !! transfers of the step: (1) partitioning between porewater (PFAS_AQ) and bed

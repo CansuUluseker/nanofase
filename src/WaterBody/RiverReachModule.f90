@@ -215,6 +215,7 @@ contains
         do i = 1, nDisp
             call me%updateDisplacement(t, i, dt, dQ, dj_spm, dj_contaminant_in, T_water_t)
         end do
+        if (allocated(me%bedSediment)) call me%bedSediment%report_stripped(me%ref, t, nDisp)
 
         call dj_contaminant_in%finalise()
 
@@ -301,7 +302,14 @@ contains
             m_spm_preupdate = me%m_spm        ! SPM pool the outflow fraction is defined against
             dj_spm_outflow = min(flushToZero(me%m_spm * k_outflow), me%m_spm)
             dj_spm_deposit = flushToZero((me%m_spm + dj_spm_in) * me%k_settle * dt)
-            dj_spm_deposit = min(dj_spm_deposit, me%m_spm + dj_spm_in)
+            ! Outflow and deposit are both taken from the start-of-displacement pool. When
+            ! settling is fast (k_settle*dt >= 1) the deposit was the whole pool plus inflow,
+            ! so outflow + deposit exceeded it and the max(..., 0) update below turned the
+            ! overshoot into new SPM. That phantom SPM left downstream, settled and was
+            ! buried there (with its PFAS), and grew through the network: in the Colne
+            ! tests it created ~300x the sediment that entered. Cap the deposit at what
+            ! the outflow leaves, as is done for the SPM-sorbed PFAS below.
+            dj_spm_deposit = min(dj_spm_deposit, max(0.0_dp, me%m_spm + dj_spm_in - dj_spm_outflow))
 
             ! Resuspension demand as an area flux; bed returns the accepted amount
             dj_spm_resus_perArea  = flushToZero(me%k_resus * me%bedSediment%Mf_bed_by_size() * dt)
