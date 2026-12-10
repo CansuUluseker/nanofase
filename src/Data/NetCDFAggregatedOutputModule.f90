@@ -647,42 +647,55 @@ contains
         call me%deallocateSoilBiota()
     end subroutine
 
-    !> Update (or store) biota output variables for this timestep (aggregated/grid-cell level)
-    !! Biota body burdens are reported per biota group and per PFAS species, summed across all
-    !! waterbodies and soil profiles in the grid cell. For grid cells with multiple waterbodies,
-    !! the value stored is from the last (highest-indexed) biota instance found, consistent with
-    !! the single-value-per-cell convention used by the aggregated output module.
+    !> Update (or store) biota output variables for this timestep (aggregated/grid-cell level).
+    !! Water biota body burdens are reported per biota group and PFAS species as the mean
+    !! over the cell's water bodies, weighted by their water volume (as the cell water
+    !! concentrations are). Previously the last water body of the cell won, which in cells
+    !! with a side channel reported zero although the main channel carried PFAS.
     subroutine updateBiotaNetCDFAggregatedOutput(me, t, tInChunk, x, y)
         class(NetCDFAggregatedOutput) :: me
         integer, intent(in) :: t, tInChunk, x, y
         integer             :: w, b, s, bidx, nSpecies
+        real(dp), allocatable :: sum_active(:,:), sum_stored(:,:), sum_vol(:)
+        real(dp)            :: vol
 
         if (.not. DATASET%hasBiota) return
+        if (DATASET%nBiota < 1) return
         nSpecies = C%contaminantDim(1)
+        allocate(sum_active(nSpecies, DATASET%nBiota), sum_stored(nSpecies, DATASET%nBiota), sum_vol(DATASET%nBiota))
+        sum_active = 0.0_dp; sum_stored = 0.0_dp; sum_vol = 0.0_dp
 
-        ! Water reaches: collect water biota (last reach wins for each biota index)
         do w = 1, me%env%item%colGridCells(x,y)%item%nReaches
             associate (reach => me%env%item%colGridCells(x,y)%item%colRiverReaches(w)%item)
+                vol = max(0.0_dp, reach%volume)
                 do b = 1, reach%nBiota
                     bidx = reach%biotaIndices(b)
                     if (bidx < 1 .or. bidx > DATASET%nBiota) cycle
                     associate (bio => reach%biota(b))
                         if (.not. allocated(bio%C_active) .or. .not. allocated(bio%C_stored)) cycle
                         do s = 1, min(nSpecies, size(bio%C_active), size(bio%C_stored))
-                            if (C%netCDFWriteMode == 'end') then
-                                if (.not. allocated(me%output_biota__C_active)) cycle
-                                me%output_biota__C_active(s, bidx, x, y, tInChunk) = bio%C_active(s)
-                                me%output_biota__C_stored(s, bidx, x, y, tInChunk) = bio%C_stored(s)
-                            else if (C%netCDFWriteMode == 'itr') then
-                                call put(me%nc__biota__C_active, bio%C_active(s), [s, bidx, x, y, t])
-                                call put(me%nc__biota__C_stored, bio%C_stored(s), [s, bidx, x, y, t])
-                            end if
+                            sum_active(s, bidx) = sum_active(s, bidx) + bio%C_active(s) * vol
+                            sum_stored(s, bidx) = sum_stored(s, bidx) + bio%C_stored(s) * vol
                         end do
+                        sum_vol(bidx) = sum_vol(bidx) + vol
                     end associate
                 end do
             end associate
         end do
-        
+
+        do bidx = 1, DATASET%nBiota
+            if (sum_vol(bidx) <= 0.0_dp) cycle
+            do s = 1, nSpecies
+                if (C%netCDFWriteMode == 'end') then
+                    if (.not. allocated(me%output_biota__C_active)) cycle
+                    me%output_biota__C_active(s, bidx, x, y, tInChunk) = sum_active(s, bidx) / sum_vol(bidx)
+                    me%output_biota__C_stored(s, bidx, x, y, tInChunk) = sum_stored(s, bidx) / sum_vol(bidx)
+                else if (C%netCDFWriteMode == 'itr') then
+                    call put(me%nc__biota__C_active, sum_active(s, bidx) / sum_vol(bidx), [s, bidx, x, y, t])
+                    call put(me%nc__biota__C_stored, sum_stored(s, bidx) / sum_vol(bidx), [s, bidx, x, y, t])
+                end if
+            end do
+        end do
     end subroutine
 
 end module

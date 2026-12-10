@@ -48,6 +48,7 @@ module DefaultsModule
         logical             :: includeSoilErosionYields = .false.       ! Should we output soil erosion yields?
         logical             :: includeSpmSizeClassBreakdown = .false.
         logical             :: includeClayEnrichment = .false.
+        real                :: initialSoilWater = 0.0                 ! Initial soil water as a fraction of field capacity [-]
         character(len=5)    :: soilPECUnits = 'kg/kg'                   ! Should soil PECs be kg/kg or kg/m3?
         character(len=5)    :: sedimentPECUnits = 'kg/kg'               ! Should sediment PECs be kg/kg or kg/m3?
         logical             :: writeMetadataAsComment = .true.          ! Should metadata be added to the top of CSV files as # comments

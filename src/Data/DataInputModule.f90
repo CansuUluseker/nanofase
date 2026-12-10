@@ -73,8 +73,8 @@ module DataInputModule
         real(dp), allocatable :: pfasBiotaTransformationRate(:,:)  ! In-organism precursor transformation, species i -> j [/day]
         real(dp), allocatable :: biota_k_uptake_contaminant(:,:) ! Uptake rates for contaminant forms [nBiota, nContaminantForms]
         real(dp), allocatable :: biota_k_elim_contaminant(:,:)   ! Elimination rates for contaminant forms [nBiota, nContaminantForms]
-        real(dp), allocatable :: biota_k_uptake_dissolved(:)     ! Uptake rate for dissolved contaminant
-        real(dp), allocatable :: biota_k_elim_dissolved(:)       ! Elimination rate for dissolved contaminant
+        real(dp), allocatable :: biota_k_uptake_dissolved(:)     ! Uptake rate for dissolved contaminant [m3 kg-1 day-1]: multiplies water concentration in kg/m3, so L/kg/day / 1000
+        real(dp), allocatable :: biota_k_elim_dissolved(:)       ! Elimination rate for dissolved contaminant [/day]
         real, allocatable :: biotaStoredFraction(:)
         character(len=17), allocatable :: biotaUptakeFromForm(:)
         integer, allocatable :: biotaHarvestInMonth(:)

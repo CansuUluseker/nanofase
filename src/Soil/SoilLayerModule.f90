@@ -64,6 +64,17 @@ module SoilLayerModule
         ! map or the soil texture (grain size, porosity); scaled by saturation each step
         me%awiSpecificArea = pfas_soil_awi_specific_area(x, y, porosity, d_grain)
 
+        ! Saturation and field capacity volumes [m3/m2] from the layer depth, and the
+        ! hydraulic conductivity. These three lines were lost when the PFAS modules were
+        ! added (June 2026): V_sat and V_FC stayed zero, so every drop of infiltration
+        ! pooled at the surface, the soil never held water and nothing ever percolated.
+        me%V_sat = WC_sat * me%depth
+        me%V_FC = WC_FC * me%depth
+        me%K_s = K_s                             ! Hydraulic conductivity [m/s]
+        ! Initial water: a fraction of field capacity (config &soil initial_soil_water;
+        ! 0 = the legacy dry start)
+        me%V_w = C%initialSoilWater * me%V_FC
+
         ! Get water temperature for initialization (use first day of simulation)
         currentDate = C%startDate
         T_water_t = DATASET%waterTemperature(currentDate%yearday())

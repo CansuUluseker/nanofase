@@ -88,6 +88,7 @@ module GlobalsModule
         logical             :: includeAttachment                !! Should attachment to soil be included?
         logical             :: includeSoilErosion               !! Should soil erosion be included?
         logical             :: includeClayEnrichment            !! Should clay enrichment be included?
+        real(dp)            :: initialSoilWater                 !! Initial soil water content as a fraction of field capacity [-] (0 = dry start)
         integer             :: nSoilLayers                      !! Number of soil layers to be modelled
         integer             :: nSedimentLayers                  !! Number of sediment layers to be modelled
         real                :: minStreamSlope                   !! Minimum stream slope, imposed where calculated stream slope is less than this value [m/m]
@@ -224,6 +225,7 @@ module GlobalsModule
         logical :: write_to_log
         logical :: include_spm_size_class_breakdown
         logical :: include_clay_enrichment
+        real(dp) :: initial_soil_water
         logical :: include_waterbody_breakdown
         logical :: write_compartment_stats
         logical :: include_estuary
@@ -249,7 +251,8 @@ module GlobalsModule
         namelist /checkpoint/ checkpoint_file, save_checkpoint, reinstate_checkpoint, preserve_timestep, &
             save_checkpoint_after_warm_up
         namelist /steady_state/ run_to_steady_state, mode, delta
-        namelist /soil/ soil_layer_depth, include_bioturbation, include_attachment, include_clay_enrichment, include_soil_erosion
+        namelist /soil/ soil_layer_depth, include_bioturbation, include_attachment, include_clay_enrichment, include_soil_erosion, &
+            initial_soil_water
         namelist /sediment/ spm_size_classes, include_bed_sediment, sediment_particle_densities, sediment_layer_depth
         namelist /water/ min_stream_slope, min_estuary_timestep, include_estuary, include_bank_erosion, include_lakes
         namelist /sources/ include_point_sources
@@ -276,6 +279,7 @@ module GlobalsModule
         include_spm_size_class_breakdown = configDefaults%includeSpmSizeClassBreakdown
         include_soil_erosion_yields = configDefaults%includeSoilErosionYields
         include_clay_enrichment = configDefaults%includeClayEnrichment
+        initial_soil_water = configDefaults%initialSoilWater
         soil_pec_units = configDefaults%soilPECUnits
         sediment_pec_units = configDefaults%sedimentPECUnits
         save_checkpoint = configDefaults%saveCheckpoint
@@ -478,6 +482,7 @@ module GlobalsModule
         C%includeBioturbation = include_bioturbation
         C%includeAttachment = include_attachment
         C%includeClayEnrichment = include_clay_enrichment
+        C%initialSoilWater = max(0.0_dp, min(1.0_dp, initial_soil_water))
         C%includeSoilErosion = include_soil_erosion
         ! Water
         C%minStreamSlope = min_stream_slope

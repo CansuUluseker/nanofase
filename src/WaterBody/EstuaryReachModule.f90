@@ -8,6 +8,7 @@ module EstuaryReachModule
     use ReactorModule
     use ContaminantModule
     use DataInputModule, only: DATASET  
+    use PFASConstantsModule, only: PFAS_AQ
     implicit none
 
     type, public, extends(Reach) :: EstuaryReach
@@ -15,6 +16,8 @@ module EstuaryReachModule
         real(dp) :: distanceToMouth     !! Distance to the mouth of the estuary [m]
         real(dp) :: tidalM2             !! Tidal harmonic coefficient M2 [-]
         real(dp) :: tidalS2             !! Tidal harmonic coefficient S2 [-]
+        real(dp), allocatable :: spm_drawn(:)   !! SPM drawn from the downstream reach on flood tides this time step [kg]
+        type(Contaminant)     :: cont_drawn     !! PFAS drawn from the downstream reach on flood tides this time step [kg]
       contains
         procedure :: create => createEstuaryReach
         procedure :: update => updateEstuaryReach
@@ -172,7 +175,15 @@ contains
         dt = C%timeStep / nDisp
         dQ_in = me%Q_in_total / nDisp
         dj_spm_erosion = (me%j_spm%soilErosion + me%j_spm%bankErosion) / nDisp
-        dj_spm_inflow = me%j_spm%inflow / nDisp
+        ! Upstream inflows are signed: an upstream estuary reach that drew water from this
+        ! one on the flood tide hands over a negative package. They all enter at the start
+        ! of the time step, while this reach still holds everything that was drawn from it
+        ! (spread over the displacements, this reach's own ebb could empty it first and the
+        ! negative remainder would be reset to zero, creating mass).
+        me%m_spm = flushToZero(max(me%m_spm + me%j_spm%inflow, 0.0_dp))
+        dj_spm_inflow = 0.0_dp
+        if (.not. allocated(me%spm_drawn)) allocate(me%spm_drawn(C%nSizeClassesSpm))
+        me%spm_drawn = 0.0_dp
         call rslt%addErrors(.errors. dj_contaminant_erosion_sources%create())
         ! Eroded PFAS scaled by the sediment transport capacity (setErosionYields), as in
         ! RiverReach, so it matches the eroded SPM that actually reaches the estuary
@@ -181,7 +192,10 @@ contains
         call dj_contaminant_erosion_sources%add_scaled(me%j_contaminant_diffuseSources, 1.0_dp/nDisp)
         call dj_contaminant_erosion_sources%add_scaled(me%j_contaminant_dissolvedRunoff, 1.0_dp/nDisp)
         call rslt%addErrors(.errors. dj_contaminant_inflow%create())
-        call dj_contaminant_inflow%multiply_scalar(me%j_contaminant_inflow, 1.0_dp/nDisp)
+        call me%m_contaminant%add(me%j_contaminant_inflow)
+        call me%m_contaminant%clamp_negative()
+        call dj_contaminant_inflow%multiply_scalar(me%j_contaminant_inflow, 0.0_dp)
+        call me%cont_drawn%multiply_scalar(me%m_contaminant, 0.0_dp)
 
         do i = 1, nDisp
             call me%updateDisplacement(t, i, dt, dQ_in, dj_spm_erosion, dj_spm_inflow, &
@@ -237,12 +251,11 @@ contains
         type(Contaminant), intent(in) :: dj_contaminant_erosion_sources, dj_contaminant_inflow
         real(dp), intent(in) :: T_water
         real(dp) :: dQ_out, changeInVolume
-        real(dp) :: dj_spm_out(C%nSizeClassesSpm)
         type(Contaminant) :: dj_contaminant_out
-        real(dp) :: dj_spm_in(C%nSizeClassesSpm)
         type(Contaminant) :: dj_contaminant_in
-        real(dp) :: dj_spm_outflow(C%nSizeClassesSpm)   ! Outflow clamped to available mass, stored -ve
-        real(dp) :: tpm_m_spm(C%nSizeClassesSpm)        ! Mass after inflow, used to size deposition
+        real(dp) :: spm_x(C%nSizeClassesSpm)           ! SPM moved to (+) or drawn from (-) the downstream reach [kg]
+        real(dp) :: f_x                                ! Fraction of the source reach's water exchanged
+        integer :: n_in                                ! Number of reaches flowing into the downstream reach
         real(dp) :: dj_spm_deposit(C%nSizeClassesSpm), dj_spm_resus(C%nSizeClassesSpm)
         real(dp) :: dj_spm_deposit_perArea(C%nSizeClassesSpm), dj_spm_resus_perArea(C%nSizeClassesSpm)
         real(dp) :: tmp_dj_spm_resus_perArea(C%nSizeClassesSpm)
@@ -260,68 +273,73 @@ contains
         dQ_out = -dQ_in + changeInVolume
         call me%setResuspensionRate(abs(dQ_out) / dt, T_water)
 
-        if (dQ_out < 0 .and. .not. isZero(me%volume)) then
-            dj_spm_out = max(me%m_spm * dQ_out / me%volume, -me%m_spm)
-            call dj_contaminant_out%multiply_scalar(me%m_contaminant, dQ_out / me%volume)
-            dj_spm_in = dj_spm_erosion + dj_spm_inflow
-            call dj_contaminant_in%add(dj_contaminant_erosion_sources)
-            call dj_contaminant_in%add(dj_contaminant_inflow)
-        else if (dQ_out > 0 .and. associated(me%outflow%item)) then
-            dj_spm_out = min(me%outflow%item%C_spm_final * dQ_out, me%outflow%item%m_spm / me%outflow%item%nInflows)
-            call dj_contaminant_out%multiply_scalar(me%outflow%item%m_contaminant, dQ_out / me%outflow%item%volume)
-            ! Incoming tide: the upstream "inflow" term is REPLACED by what this reach pushes
-            ! back upstream, not added to the downstream inflow
-            dj_spm_in = dj_spm_erosion - min(me%m_spm * dQ_out / me%volume, me%m_spm)
-            call dj_contaminant_in%add(dj_contaminant_erosion_sources)
-            call dj_contaminant_in%add(dj_contaminant_inflow)
-            call dj_contaminant_in%add_scaled(me%m_contaminant, -dQ_out / me%volume)
-        else if (dQ_out > 0) then
-            ! Incoming tide, but no downstream reach to draw water back from, so nothing flows
-            ! out and the only inputs are erosion and the upstream inflow
-            dj_spm_out = 0.0_dp
-            call dj_contaminant_out%multiply_scalar(me%m_contaminant, 0.0_dp)
-            dj_spm_in = dj_spm_erosion + dj_spm_inflow
-            call dj_contaminant_in%add(dj_contaminant_erosion_sources)
-            call dj_contaminant_in%add(dj_contaminant_inflow)
-        else
-            ! Slack tide (dQ_out == 0), or an ebb displacement on a reach that has run dry
-            ! (zero volume). Nothing moves in or out. These two cases previously shared the
-            ! branch above, which kept adding erosion and inflow to a reach with no water in it.
-            dj_spm_out = 0.0_dp
-            dj_spm_in = 0.0_dp
-            call dj_contaminant_out%multiply_scalar(me%m_contaminant, 0.0_dp)
+        ! Erosion and sources of this displacement (upstream inflows entered at the start
+        ! of the time step, in update)
+        me%m_spm = me%m_spm + dj_spm_erosion + dj_spm_inflow
+        call me%m_contaminant%add(dj_contaminant_erosion_sources)
+        call me%m_contaminant%add(dj_contaminant_inflow)
+
+        ! Tidal exchange with the downstream reach, as one signed transfer [kg], positive
+        ! to the downstream reach. Ebb (dQ_out < 0): a fraction |dQ_out|/V of this reach's
+        ! water leaves, with its SPM and PFAS. Flood (dQ_out > 0): a fraction dQ_out/V_down
+        ! of the downstream reach's water comes in; the downstream reach loses it when it
+        ! reads this reach's (negative) outflow as its inflow. What this reach draws over the
+        ! time step is capped at its share (1/nInflows) of the downstream reach's pool, which
+        ! does not change until that reach is updated. At the catchment outlet nothing comes
+        ! in on the flood (no PFAS in the sea).
+        ! (This replaces an exchange whose signs were reversed for PFAS: the ebb package was
+        ! negative, so removing it added mass, and the flood draw was subtracted. Scenario E
+        ! grew 30 kg to 10^98 kg.)
+        spm_x = 0.0_dp
+        call dj_contaminant_out%multiply_scalar(me%m_contaminant, 0.0_dp)
+        if (dQ_out < 0.0_dp .and. me%volume > C%epsilon) then
+            f_x = min(1.0_dp, -dQ_out / me%volume)
+            spm_x = max(0.0_dp, me%m_spm) * f_x
+            call dj_contaminant_out%multiply_scalar(me%m_contaminant, f_x)
+        else if (dQ_out > 0.0_dp .and. associated(me%outflow%item)) then
+            if (me%outflow%item%volume > C%epsilon) then
+                f_x = min(1.0_dp, dQ_out / me%outflow%item%volume)
+                n_in = max(1, me%outflow%item%nInflows)
+                spm_x = min(max(0.0_dp, me%outflow%item%m_spm) * f_x, &
+                            max(0.0_dp, me%outflow%item%m_spm / n_in - me%spm_drawn))
+                me%spm_drawn = me%spm_drawn + spm_x
+                spm_x = -spm_x
+                if (allocated(me%outflow%item%m_contaminant%c) .and. allocated(me%cont_drawn%c)) then
+                    dj_contaminant_out%c = -min(max(0.0_dp, me%outflow%item%m_contaminant%c) * f_x, &
+                        max(0.0_dp, me%outflow%item%m_contaminant%c / n_in - me%cont_drawn%c))
+                    me%cont_drawn%c = me%cont_drawn%c - dj_contaminant_out%c
+                    dj_contaminant_out%m_dissolved = sum(dj_contaminant_out%c(:,:,PFAS_AQ))
+                end if
+            end if
         end if
-
-        ! Size deposition on the mass after inflow but before outflow, as RiverReach does
-        tpm_m_spm = max(me%m_spm + dj_spm_in, 0.0_dp)
-        dj_spm_deposit = min(me%k_settle * dt * tpm_m_spm, tpm_m_spm)
-
-        ! Clamp the outflow to the mass actually available and negate it: outflows are stored
-        ! -ve throughout the model
-        dj_spm_outflow = -min(me%m_spm, dj_spm_out)
-        me%m_spm = flushToZero(max(me%m_spm + dj_spm_in - dj_spm_outflow, 0.0_dp))
-        call me%m_contaminant%add(dj_contaminant_in)
+        me%m_spm = flushToZero(max(me%m_spm - spm_x, 0.0_dp))
         call me%m_contaminant%add_scaled(dj_contaminant_out, -1.0_dp)
-        ! dj_contaminant_in can be net-negative on an incoming tide (mass pushed back
-        ! upstream); flush any resulting FP-noise negatives on the canonical store
         call me%m_contaminant%clamp_negative()
 
-        dj_spm_resus = me%k_resus * me%bedSediment%Mf_bed_by_size() * dt
+        ! Deposition, sized on the pool left after the exchange (so the deposit and the
+        ! outflow can't both take the same sediment)
+        dj_spm_deposit = min(me%k_settle * dt * max(0.0_dp, me%m_spm), max(0.0_dp, me%m_spm))
 
+        ! Resuspension demand is a flux per m2 of bed [kg/m2]: Mf_bed_by_size is per m2.
+        ! (It was divided by the bed area a second time, making it almost nil.)
+        dj_spm_resus_perArea = flushToZero(me%k_resus * me%bedSediment%Mf_bed_by_size() * dt)
         dj_spm_deposit_perArea = divideCheckZero(dj_spm_deposit, me%bedArea)
-        dj_spm_resus_perArea = divideCheckZero(dj_spm_resus, me%bedArea)
         tmp_dj_spm_resus_perArea = dj_spm_resus_perArea
 
         if (C%includeBedSediment) then
             call rslt%addErrors(.errors. me%bedSediment%resuspend(tmp_dj_spm_resus_perArea))
+            ! resuspend returns the demand it could not meet; the rest left the bed
             dj_spm_resus_perArea = dj_spm_resus_perArea - tmp_dj_spm_resus_perArea
+            dj_spm_resus = dj_spm_resus_perArea * me%bedArea
             ! depositToBed takes an absolute mass [kg] and divides by bedArea itself, so it doesn't
             ! want the perArea version here
             call rslt%addErrors(.errors. me%depositToBed(dj_spm_deposit))
             if (.not. C%ignoreContaminant) then
                 ! SPM-sorbed contaminant deposits in proportion to the SPM mass
-                ! deposited (PFAS_SPM slot package) and is removed from the water
-                call me%m_contaminant%deposition(divideCheckZero(sum(dj_spm_deposit), sum(tpm_m_spm)), &
+                ! deposited (PFAS_SPM slot package) and is removed from the water. The
+                ! fraction is of the SPM pool after inflow and outflow, the pool the PFAS
+                ! store now matches.
+                call me%m_contaminant%deposition(divideCheckZero(sum(dj_spm_deposit), sum(me%m_spm)), &
                                                  dj_contaminant_deposit)
                 call me%m_contaminant%add_scaled(dj_contaminant_deposit, -1.0_dp)
 
@@ -341,10 +359,18 @@ contains
 
                 call me%m_contaminant%clamp_negative()
             end if
+            ! The suspended sediment that settled leaves the water, and the resuspended
+            ! sediment enters it. Neither was applied before: settled sediment was created
+            ! in the bed and resuspended sediment vanished.
+            me%m_spm = flushToZero(max(me%m_spm - dj_spm_deposit + dj_spm_resus, 0.0_dp))
+        else
+            ! No bed: nothing settles or resuspends
+            dj_spm_deposit = 0.0_dp
+            dj_spm_resus = 0.0_dp
         end if
 
         me%Q%outflow = me%Q%outflow + dQ_out
-        me%j_spm%outflow = me%j_spm%outflow + dj_spm_outflow        ! dj_spm_outflow is already -ve
+        me%j_spm%outflow = me%j_spm%outflow - spm_x                 ! legacy SPM convention: outflow -ve
         call me%j_contaminant_outflow%add(dj_contaminant_out)
         me%j_spm%deposition = me%j_spm%deposition - dj_spm_deposit
         me%j_spm%resuspension = me%j_spm%resuspension + dj_spm_resus
