@@ -280,16 +280,7 @@ contains
         call me%m_contaminant%add(dj_contaminant_inflow)
 
         ! Tidal exchange with the downstream reach, as one signed transfer [kg], positive
-        ! to the downstream reach. Ebb (dQ_out < 0): a fraction |dQ_out|/V of this reach's
-        ! water leaves, with its SPM and PFAS. Flood (dQ_out > 0): a fraction dQ_out/V_down
-        ! of the downstream reach's water comes in; the downstream reach loses it when it
-        ! reads this reach's (negative) outflow as its inflow. What this reach draws over the
-        ! time step is capped at its share (1/nInflows) of the downstream reach's pool, which
-        ! does not change until that reach is updated. At the catchment outlet nothing comes
-        ! in on the flood (no PFAS in the sea).
-        ! (This replaces an exchange whose signs were reversed for PFAS: the ebb package was
-        ! negative, so removing it added mass, and the flood draw was subtracted. Scenario E
-        ! grew 30 kg to 10^98 kg.)
+        ! to the downstream reach. 
         spm_x = 0.0_dp
         call dj_contaminant_out%multiply_scalar(me%m_contaminant, 0.0_dp)
         if (dQ_out < 0.0_dp .and. me%volume > C%epsilon) then

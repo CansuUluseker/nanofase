@@ -65,9 +65,7 @@ module SoilLayerModule
         me%awiSpecificArea = pfas_soil_awi_specific_area(x, y, porosity, d_grain)
 
         ! Saturation and field capacity volumes [m3/m2] from the layer depth, and the
-        ! hydraulic conductivity. These three lines were lost when the PFAS modules were
-        ! added (June 2026): V_sat and V_FC stayed zero, so every drop of infiltration
-        ! pooled at the surface, the soil never held water and nothing ever percolated.
+        ! hydraulic conductivity. 
         me%V_sat = WC_sat * me%depth
         me%V_FC = WC_FC * me%depth
         me%K_s = K_s                             ! Hydraulic conductivity [m/s]

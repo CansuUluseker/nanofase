@@ -650,8 +650,7 @@ contains
     !> Update (or store) biota output variables for this timestep (aggregated/grid-cell level).
     !! Water biota body burdens are reported per biota group and PFAS species as the mean
     !! over the cell's water bodies, weighted by their water volume (as the cell water
-    !! concentrations are). Previously the last water body of the cell won, which in cells
-    !! with a side channel reported zero although the main channel carried PFAS.
+    !! concentrations are). 
     subroutine updateBiotaNetCDFAggregatedOutput(me, t, tInChunk, x, y)
         class(NetCDFAggregatedOutput) :: me
         integer, intent(in) :: t, tInChunk, x, y
