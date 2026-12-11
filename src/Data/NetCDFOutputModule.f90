@@ -815,9 +815,6 @@ module NetCDFOutputModule
         nx   = DATASET%gridShape(1)
         ny   = DATASET%gridShape(2)
 
-        ! The dominant land use the soil model assigned to each cell (SoilProfile). The
-        ! input 'land_use' variable is not read by the model at present, so this shows
-        ! what was actually simulated; cells outside the model domain are fill.
         allocate(land_use_idx(nx, ny))
         land_use_idx = nf90_fill_int
         do iy = 1, ny

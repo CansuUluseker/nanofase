@@ -89,6 +89,8 @@ module GlobalsModule
         logical             :: includeSoilErosion               !! Should soil erosion be included?
         logical             :: includeClayEnrichment            !! Should clay enrichment be included?
         real(dp)            :: initialSoilWater                 !! Initial soil water content as a fraction of field capacity [-] (0 = dry start)
+        logical             :: includeSoilEvapotranspiration    !! Withdraw evaporation in excess of precipitation from soil storage?
+        real(dp)            :: soilWiltingFraction              !! Soil water floor for evapotranspiration, as a fraction of field capacity [-]
         integer             :: nSoilLayers                      !! Number of soil layers to be modelled
         integer             :: nSedimentLayers                  !! Number of sediment layers to be modelled
         real                :: minStreamSlope                   !! Minimum stream slope, imposed where calculated stream slope is less than this value [m/m]
@@ -226,6 +228,8 @@ module GlobalsModule
         logical :: include_spm_size_class_breakdown
         logical :: include_clay_enrichment
         real(dp) :: initial_soil_water
+        logical :: include_soil_evapotranspiration
+        real(dp) :: soil_wilting_fraction
         logical :: include_waterbody_breakdown
         logical :: write_compartment_stats
         logical :: include_estuary
@@ -252,7 +256,7 @@ module GlobalsModule
             save_checkpoint_after_warm_up
         namelist /steady_state/ run_to_steady_state, mode, delta
         namelist /soil/ soil_layer_depth, include_bioturbation, include_attachment, include_clay_enrichment, include_soil_erosion, &
-            initial_soil_water
+            initial_soil_water, include_soil_evapotranspiration, soil_wilting_fraction
         namelist /sediment/ spm_size_classes, include_bed_sediment, sediment_particle_densities, sediment_layer_depth
         namelist /water/ min_stream_slope, min_estuary_timestep, include_estuary, include_bank_erosion, include_lakes
         namelist /sources/ include_point_sources
@@ -280,6 +284,8 @@ module GlobalsModule
         include_soil_erosion_yields = configDefaults%includeSoilErosionYields
         include_clay_enrichment = configDefaults%includeClayEnrichment
         initial_soil_water = configDefaults%initialSoilWater
+        include_soil_evapotranspiration = configDefaults%includeSoilEvapotranspiration
+        soil_wilting_fraction = configDefaults%soilWiltingFraction
         soil_pec_units = configDefaults%soilPECUnits
         sediment_pec_units = configDefaults%sedimentPECUnits
         save_checkpoint = configDefaults%saveCheckpoint
@@ -483,6 +489,8 @@ module GlobalsModule
         C%includeAttachment = include_attachment
         C%includeClayEnrichment = include_clay_enrichment
         C%initialSoilWater = max(0.0_dp, min(1.0_dp, initial_soil_water))
+        C%includeSoilEvapotranspiration = include_soil_evapotranspiration
+        C%soilWiltingFraction = max(0.0_dp, min(1.0_dp, soil_wilting_fraction))
         C%includeSoilErosion = include_soil_erosion
         ! Water
         C%minStreamSlope = min_stream_slope

@@ -16,12 +16,28 @@ module EstuaryReachModule
         real(dp) :: distanceToMouth     !! Distance to the mouth of the estuary [m]
         real(dp) :: tidalM2             !! Tidal harmonic coefficient M2 [-]
         real(dp) :: tidalS2             !! Tidal harmonic coefficient S2 [-]
-        real(dp), allocatable :: spm_drawn(:)   !! SPM drawn from the downstream reach on flood tides this time step [kg]
-        type(Contaminant)     :: cont_drawn     !! PFAS drawn from the downstream reach on flood tides this time step [kg]
+        ! Estuary reaches step through each day together, hour by hour (see updateEstuaryReach).
+        ! Set up for the time step by update and used by every displacement:
+        integer  :: nDispStep = 0                   !! Displacements in this time step
+        real(dp) :: dtStep = 0.0_dp                 !! Length of a displacement [s]
+        real(dp) :: dQ_inStep = 0.0_dp              !! Water from runoff and upstream rivers per displacement [m3]
+        real(dp) :: T_waterStep = 0.0_dp            !! Water temperature this time step [C]
+        real(dp), allocatable :: dj_spm_erosionStep(:), dj_spm_inflowStep(:)  !! SPM in per displacement [kg]
+        type(Contaminant) :: dj_sourcesStep         !! PFAS from erosion, runoff and sources per displacement [kg]
+        type(Contaminant) :: dj_inflowStep          !! PFAS from upstream rivers per displacement [kg]
+        ! Exchange with the reach below in the current displacement, read by that reach in the
+        ! same displacement:
+        real(dp) :: q_down = 0.0_dp                 !! Water sent down, + ebb / - flood [m3]
+        type(Contaminant) :: cont_ebb               !! PFAS sent down on the ebb [kg]
+        real(dp), allocatable :: spm_ebb(:)         !! SPM sent down on the ebb [kg]
+        type(Contaminant) :: cont_drawn             !! PFAS drawn up from the reach below on the flood [kg]
+        real(dp), allocatable :: spm_drawn(:)       !! SPM drawn up from the reach below on the flood [kg]
       contains
         procedure :: create => createEstuaryReach
         procedure :: update => updateEstuaryReach
         procedure :: updateDisplacement => updateDisplacementEstuaryReach
+        procedure :: stepDisplacement => stepDisplacementEstuaryReach
+        procedure :: finishStep => finishStepEstuaryReach
         procedure :: setDimensions
         procedure :: parseInputData => parseInputDataEstuaryReach
         procedure :: calculateDepth => calculateDepth
@@ -111,11 +127,12 @@ contains
         real(dp) :: changeInVolume
         real(dp) :: Q_outflow                   ! Provisional outflow, used only to decide the sense of the tide
         real(dp) :: j_spm_in_total(C%nSizeClassesSpm)
-        integer :: i, nDisp
-        real(dp) :: dt, dQ_in
-        real(dp) :: dj_spm_erosion(C%nSizeClassesSpm)
-        real(dp) :: dj_spm_inflow(C%nSizeClassesSpm)
-        type(Contaminant) :: dj_contaminant_erosion_sources, dj_contaminant_inflow
+        integer :: i, d, k, nDisp, nChain
+        type(Contaminant) :: j_contaminant_delivered    ! PFAS delivered by upstream river reaches this step [kg]
+        real(dp) :: j_spm_delivered(C%nSizeClassesSpm)  ! SPM delivered by upstream river reaches this step [kg]
+        real(dp) :: Q_delivered                          ! Water delivered by upstream river reaches this step [m3]
+        type(ReachPointer), allocatable :: chain(:)      ! Estuary reaches above this one, upstream first
+        logical :: isLast
         type(datetime) :: currentDate
         real(dp) :: T_water_t
 
@@ -124,11 +141,20 @@ contains
         currentDate = C%startDate + timedelta(t-1)
         T_water_t = me%T_water(currentDate%yearday())
 
-        ! Outflows are stored as negative, so subtract to accumulate a positive inflow
+        call rslt%addErrors(.errors. j_contaminant_delivered%create())
+        j_spm_delivered = 0.0_dp
+        Q_delivered = 0.0_dp
         do i = 1, me%nInflows
-            me%Q%inflow = me%Q%inflow - me%inflows(i)%item%Q_final%outflow
-            me%j_spm%inflow = me%j_spm%inflow - me%inflows(i)%item%j_spm_final%outflow
-            call me%j_contaminant_inflow%add(me%inflows(i)%item%get_j_contaminant_outflow())
+            select type (up => me%inflows(i)%item)
+                type is (EstuaryReach)
+                class default
+                    me%Q%inflow = me%Q%inflow - up%Q%outflow
+                    me%j_spm%inflow = me%j_spm%inflow - up%j_spm%outflow
+                    call me%j_contaminant_inflow%add(up%get_j_contaminant_outflow())
+                    Q_delivered = Q_delivered - up%Q%outflow
+                    j_spm_delivered = j_spm_delivered - up%j_spm%outflow
+                    call j_contaminant_delivered%add(up%get_j_contaminant_outflow())
+            end select
         end do
 
         me%Q%runoff = q_runoff * contributingArea
@@ -139,19 +165,11 @@ contains
 
         call me%setDimensions((t-1) * C%timeStep / C%minEstuaryTimestep)
         changeInVolume = me%changeInVolume((t-1)*24, t*24)
-        ! Provisional outflow, telling us the direction of the tide: +ve is upstream (incoming) tidal
-        ! flow, -ve is downstream. This must go in a local, not in me%Q%outflow: the displacement
-        ! loop below accumulates dQ_out into me%Q%outflow, and since the accumulated total is this
-        ! same quantity, storing it here doubles the outflow
+        
         Q_outflow = changeInVolume - me%Q%inflow - me%Q%runoff - me%Q%transfers
         me%Q_in_total = me%Q%runoff + me%Q%transfers
         j_spm_in_total = me%j_spm%soilErosion + me%j_spm%transfers
-        ! Contaminant inputs are deliberately not tallied here. The displacement loop below adds
-        ! runoff, point sources, diffuse sources and the upstream inflow to me%m_contaminant via
-        ! dj_contaminant_erosion_sources / dj_contaminant_inflow (each 1/nDisp of the timestep
-        ! total, summed over nDisp displacements). Passing the same totals to reactor%update,
-        ! which adds them to me%m_contaminant again through its pointer, would count every contaminant
-        ! input twice per timestep
+        
         if (Q_outflow > 0) then
             me%Q_in_total = me%Q_in_total + Q_outflow
             j_spm_in_total = j_spm_in_total + me%j_spm%outflow
@@ -167,57 +185,147 @@ contains
         call me%setResuspensionRate(me%Q_in_total / C%timeStep, T_water_t)
         call me%setSettlingRate(T_water_t)
 
-        if (isZero(me%Q_in_total) .or. isZero(me%volume)) then
-            nDisp = C%timeStep / C%minEstuaryTimestep
-        else
-            nDisp = max(ceiling(me%Q_in_total / me%volume), C%timeStep / C%minEstuaryTimestep)
-        end if
-        dt = C%timeStep / nDisp
-        dQ_in = me%Q_in_total / nDisp
-        dj_spm_erosion = (me%j_spm%soilErosion + me%j_spm%bankErosion) / nDisp
-        ! Upstream inflows are signed: an upstream estuary reach that drew water from this
-        ! one on the flood tide hands over a negative package. They all enter at the start
-        ! of the time step, while this reach still holds everything that was drawn from it
-        ! (spread over the displacements, this reach's own ebb could empty it first and the
-        ! negative remainder would be reset to zero, creating mass).
-        me%m_spm = flushToZero(max(me%m_spm + me%j_spm%inflow, 0.0_dp))
-        dj_spm_inflow = 0.0_dp
-        if (.not. allocated(me%spm_drawn)) allocate(me%spm_drawn(C%nSizeClassesSpm))
-        me%spm_drawn = 0.0_dp
-        call rslt%addErrors(.errors. dj_contaminant_erosion_sources%create())
+        ! Hourly displacements, the same in every estuary reach so that they can step together.
+        ! (Finer steps also froze the tide: setDimensions and changeInVolume take whole hours.)
+        nDisp = C%timeStep / C%minEstuaryTimestep
+        me%nDispStep = nDisp
+        me%dtStep = C%timeStep / nDisp
+        me%T_waterStep = T_water_t
+        ! Water entering in every displacement: runoff, transfers and the upstream rivers'
+        ! outflow (the exchange with upstream estuary reaches is added per displacement). This
+        ! was Q_in_total / nDisp, which also counted a net flood from the reach below and left
+        ! out a net flow to the reach above, so the exchange with the reach below did not
+        ! balance the change in volume.
+        me%dQ_inStep = (me%Q%runoff + me%Q%transfers + Q_delivered) / nDisp
+        me%dj_spm_erosionStep = (me%j_spm%soilErosion + me%j_spm%bankErosion) / nDisp
+        ! River deliveries enter spread over the displacements, like the other inputs: entering
+        ! all at once, a reach whose volume is replaced several times a day was flushed seaward
+        ! before the day ended, and the upper estuary showed no PFAS below a contaminated river.
+        me%dj_spm_inflowStep = j_spm_delivered / nDisp
         ! Eroded PFAS scaled by the sediment transport capacity (setErosionYields), as in
         ! RiverReach, so it matches the eroded SPM that actually reaches the estuary
-        call dj_contaminant_erosion_sources%multiply_scalar(me%j_contaminant_soilErosion, 1.0_dp/nDisp)
-        call dj_contaminant_erosion_sources%add_scaled(me%j_contaminant_pointSources, 1.0_dp/nDisp)
-        call dj_contaminant_erosion_sources%add_scaled(me%j_contaminant_diffuseSources, 1.0_dp/nDisp)
-        call dj_contaminant_erosion_sources%add_scaled(me%j_contaminant_dissolvedRunoff, 1.0_dp/nDisp)
-        call rslt%addErrors(.errors. dj_contaminant_inflow%create())
-        call me%m_contaminant%add(me%j_contaminant_inflow)
-        call me%m_contaminant%clamp_negative()
-        call dj_contaminant_inflow%multiply_scalar(me%j_contaminant_inflow, 0.0_dp)
+        call me%dj_sourcesStep%multiply_scalar(me%j_contaminant_soilErosion, 1.0_dp/nDisp)
+        call me%dj_sourcesStep%add_scaled(me%j_contaminant_pointSources, 1.0_dp/nDisp)
+        call me%dj_sourcesStep%add_scaled(me%j_contaminant_diffuseSources, 1.0_dp/nDisp)
+        call me%dj_sourcesStep%add_scaled(me%j_contaminant_dissolvedRunoff, 1.0_dp/nDisp)
+        call me%dj_inflowStep%multiply_scalar(j_contaminant_delivered, 1.0_dp/nDisp)
+        call j_contaminant_delivered%finalise()
+        ! Nothing exchanged with the reach below yet
+        me%q_down = 0.0_dp
+        call me%cont_ebb%multiply_scalar(me%m_contaminant, 0.0_dp)
         call me%cont_drawn%multiply_scalar(me%m_contaminant, 0.0_dp)
+        if (.not. allocated(me%spm_ebb)) allocate(me%spm_ebb(C%nSizeClassesSpm))
+        if (.not. allocated(me%spm_drawn)) allocate(me%spm_drawn(C%nSizeClassesSpm))
+        me%spm_ebb = 0.0_dp
+        me%spm_drawn = 0.0_dp
 
-        do i = 1, nDisp
-            call me%updateDisplacement(t, i, dt, dQ_in, dj_spm_erosion, dj_spm_inflow, &
-                                      dj_contaminant_erosion_sources, dj_contaminant_inflow, T_water_t)
+        call rslt%addToTrace("Updating " // trim(me%ref) // " on timestep #" // trim(str(t)))
+        call LOGR%toFile(errors = .errors. rslt)
+        call ERROR_HANDLER%trigger(errors = .errors. rslt)
+
+        
+        isLast = .true.
+        if (associated(me%outflow%item)) then
+            select type (dn => me%outflow%item)
+                type is (EstuaryReach)
+                    isLast = .false.
+            end select
+        end if
+        if (.not. isLast) return
+
+        nChain = 0
+        allocate(chain(0))
+        call collectEstuaryChain(me, chain, nChain)
+        do d = 1, nDisp
+            do k = 1, nChain
+                select type (r => chain(k)%item)
+                    type is (EstuaryReach)
+                        call r%stepDisplacement(t, d)
+                end select
+            end do
+            call me%stepDisplacement(t, d)
         end do
-        if (allocated(me%bedSediment)) call me%bedSediment%report_stripped(me%ref, t, nDisp)
+        do k = 1, nChain
+            select type (r => chain(k)%item)
+                type is (EstuaryReach)
+                    call r%finishStep(t)
+            end select
+        end do
+        call me%finishStep(t)
+    end subroutine
+
+    !> The estuary reaches that drain into this one, directly or through others, each after
+    !! every reach above it (so stepping them in this order goes upstream first)
+    recursive subroutine collectEstuaryChain(r, chain, n)
+        class(Reach), intent(in) :: r
+        type(ReachPointer), allocatable, intent(inout) :: chain(:)
+        integer, intent(inout) :: n
+        type(ReachPointer), allocatable :: tmp(:)
+        integer :: i
+        do i = 1, r%nInflows
+            select type (up => r%inflows(i)%item)
+                type is (EstuaryReach)
+                    call collectEstuaryChain(up, chain, n)
+                    if (n >= size(chain)) then
+                        allocate(tmp(max(4, 2 * n)))
+                        tmp(1:n) = chain(1:n)
+                        call move_alloc(tmp, chain)
+                    end if
+                    n = n + 1
+                    chain(n)%item => r%inflows(i)%item
+            end select
+        end do
+    end subroutine
+
+    !> One displacement of this time step, with the inputs set up by update
+    subroutine stepDisplacementEstuaryReach(me, t, d)
+        class(EstuaryReach), intent(inout) :: me
+        integer, intent(in) :: t, d
+        real(dp) :: dt, dQ_in, T_water
+        real(dp) :: dj_spm_erosion(C%nSizeClassesSpm), dj_spm_inflow(C%nSizeClassesSpm)
+        type(Contaminant) :: dj_sources, dj_inflow
+        ! Local copies, so that no component of me is also passed as a separate argument
+        dt = me%dtStep
+        dQ_in = me%dQ_inStep
+        T_water = me%T_waterStep
+        dj_spm_erosion = me%dj_spm_erosionStep
+        dj_spm_inflow = me%dj_spm_inflowStep
+        call dj_sources%multiply_scalar(me%dj_sourcesStep, 1.0_dp)
+        call dj_inflow%multiply_scalar(me%dj_inflowStep, 1.0_dp)
+        call me%updateDisplacement(t, d, dt, dQ_in, dj_spm_erosion, dj_spm_inflow, dj_sources, dj_inflow, T_water)
+        call dj_sources%finalise()
+        call dj_inflow%finalise()
+    end subroutine
+
+    !> After the displacements: the time step's in-channel processes, biota and records
+    subroutine finishStepEstuaryReach(me, t)
+        class(EstuaryReach), intent(inout) :: me
+        integer, intent(in) :: t
+        type(Result) :: rslt
+        integer :: i
+
+        ! What was exchanged with the upstream estuary reaches, for the inflow records
+        do i = 1, me%nInflows
+            select type (up => me%inflows(i)%item)
+                type is (EstuaryReach)
+                    me%Q%inflow = me%Q%inflow - up%Q%outflow
+                    me%j_spm%inflow = me%j_spm%inflow - up%j_spm%outflow
+                    call me%j_contaminant_inflow%add(up%get_j_contaminant_outflow())
+            end select
+        end do
+        if (allocated(me%bedSediment)) call me%bedSediment%report_stripped(me%ref, t, me%nDispStep)
 
         me%C_spm = divideCheckZero(me%m_spm, me%volume)
 
         ! Run the reactor's in-channel processes (partitioning, transformation, foam, atmosphere).
-        ! No inflow flux is passed: the displacement loop has already added every contaminant
-        ! input to me%m_contaminant, and reactor%update would add them a second time.
-        ! Pass the full timestep, not the per-displacement dt: this is called once per timestep,
-        ! after the displacement loop, so dt = C%timeStep / nDisp applied the reactor's rate
-        ! processes over only 1/nDisp of the timestep. 
+
         if (.not. C%ignoreContaminant .and. .not. isZero(me%volume)) then
             ! Bed porewater partitioning/transformation and the dissolved
             ! sediment-water exchange, once per time step
             call me%exchangePfasWithBed(real(C%timeStep, dp))
             ! Refresh the reactor's copies of this step's volume, SPM, settling,
             ! temperature and surface (air-water interface) area before it runs
-            call me%reactor%setState(me%volume, T_water_t, me%C_spm, me%W_settle_spm, me%surfaceArea)
+            call me%reactor%setState(me%volume, me%T_waterStep, me%C_spm, me%W_settle_spm, me%surfaceArea)
             call rslt%addErrors(.errors. me%reactor%update(dt=real(C%timeStep, dp)))
             call me%recordSurfaceLosses()
             ! me%reactor%contaminant IS a pointer to me%m_contaminant, so no copy is needed.
@@ -228,16 +336,13 @@ contains
             end if
         end if
 
-        call dj_contaminant_erosion_sources%finalise()
-        call dj_contaminant_inflow%finalise()
-
         do i = 1, me%nBiota
             ! Dietary exposure from the prey's current burden (food web)
             call update_diets(me%biota)
             call rslt%addErrors(.errors. me%biota(i)%update(t, me%m_contaminant%divideCheckZero(me%volume)))
         end do
 
-        call rslt%addToTrace("Updating " // trim(me%ref) // " on timestep #" // trim(str(t)))
+        call rslt%addToTrace("Finishing " // trim(me%ref) // " on timestep #" // trim(str(t)))
         call LOGR%toFile(errors = .errors. rslt)
         call ERROR_HANDLER%trigger(errors = .errors. rslt)
     end subroutine
@@ -253,9 +358,11 @@ contains
         real(dp) :: dQ_out, changeInVolume
         type(Contaminant) :: dj_contaminant_out
         type(Contaminant) :: dj_contaminant_in
-        real(dp) :: spm_x(C%nSizeClassesSpm)           ! SPM moved to (+) or drawn from (-) the downstream reach [kg]
-        real(dp) :: f_x                                ! Fraction of the source reach's water exchanged
-        integer :: n_in                                ! Number of reaches flowing into the downstream reach
+        real(dp) :: spm_x(C%nSizeClassesSpm)           ! SPM sent to (+) or drawn from (-) the reach below [kg]
+        real(dp) :: f_x                                ! Share of the source reach's water exchanged
+        real(dp) :: q_up_net                           ! Net water from the upstream estuary reaches [m3]
+        integer :: n_in                                ! Number of reaches flowing into the reach below
+        integer :: i
         real(dp) :: dj_spm_deposit(C%nSizeClassesSpm), dj_spm_resus(C%nSizeClassesSpm)
         real(dp) :: dj_spm_deposit_perArea(C%nSizeClassesSpm), dj_spm_resus_perArea(C%nSizeClassesSpm)
         real(dp) :: tmp_dj_spm_resus_perArea(C%nSizeClassesSpm)
@@ -270,38 +377,67 @@ contains
 
         call me%setDimensions((t-1)*C%timeStep/3600 + d*(int(dt)/3600))
         changeInVolume = me%changeInVolume((t-1)*24 + (d-1)*(int(dt)/3600), (t-1)*24 + d*(int(dt)/3600))
-        dQ_out = -dQ_in + changeInVolume
+        ! What the upstream estuary reaches did in this displacement (they step first): water
+        ! from (+) or to (-) them, the PFAS and SPM of their ebb, and what they drew up from this
+        ! reach on their flood. The draws were taken from this reach's store as it stood at the
+        ! end of the last displacement and capped at it, so removing them first cannot go below
+        ! zero.
+        q_up_net = 0.0_dp
+        do i = 1, me%nInflows
+            select type (up => me%inflows(i)%item)
+                type is (EstuaryReach)
+                    q_up_net = q_up_net + up%q_down
+                    if (allocated(up%spm_drawn)) me%m_spm = me%m_spm - up%spm_drawn + up%spm_ebb
+                    call me%m_contaminant%add_scaled(up%cont_drawn, -1.0_dp)
+                    call me%m_contaminant%add(up%cont_ebb)
+            end select
+        end do
+        me%m_spm = flushToZero(max(me%m_spm, 0.0_dp))
+        call me%m_contaminant%clamp_negative()
+        dQ_out = -(dQ_in + q_up_net) + changeInVolume
         call me%setResuspensionRate(abs(dQ_out) / dt, T_water)
 
-        ! Erosion and sources of this displacement (upstream inflows entered at the start
-        ! of the time step, in update)
+        ! Erosion, sources and river inflow of this displacement
         me%m_spm = me%m_spm + dj_spm_erosion + dj_spm_inflow
         call me%m_contaminant%add(dj_contaminant_erosion_sources)
         call me%m_contaminant%add(dj_contaminant_inflow)
 
-        ! Tidal exchange with the downstream reach, as one signed transfer [kg], positive
-        ! to the downstream reach. 
+        ! Tidal exchange with the reach below, as one signed transfer [kg], positive to the
+        ! reach below, recorded for it to read in this displacement
+        me%q_down = -dQ_out
+        call me%cont_ebb%multiply_scalar(me%m_contaminant, 0.0_dp)
+        call me%cont_drawn%multiply_scalar(me%m_contaminant, 0.0_dp)
+        me%spm_ebb = 0.0_dp
+        me%spm_drawn = 0.0_dp
         spm_x = 0.0_dp
         call dj_contaminant_out%multiply_scalar(me%m_contaminant, 0.0_dp)
-        if (dQ_out < 0.0_dp .and. me%volume > C%epsilon) then
-            f_x = min(1.0_dp, -dQ_out / me%volume)
+        if (dQ_out < 0.0_dp .and. me%volume - dQ_out > C%epsilon) then
+            ! Ebb: the water leaving is a share of the water held before it left, i.e. the
+            ! end-of-displacement volume plus the outflow. (Dividing by the end volume alone
+            ! gave shares > 1 near low water, so shallow reaches emptied on every ebb.)
+            f_x = min(1.0_dp, -dQ_out / (me%volume - dQ_out))
             spm_x = max(0.0_dp, me%m_spm) * f_x
             call dj_contaminant_out%multiply_scalar(me%m_contaminant, f_x)
+            me%spm_ebb = spm_x
+            call me%cont_ebb%multiply_scalar(dj_contaminant_out, 1.0_dp)
         else if (dQ_out > 0.0_dp .and. associated(me%outflow%item)) then
-            if (me%outflow%item%volume > C%epsilon) then
-                f_x = min(1.0_dp, dQ_out / me%outflow%item%volume)
-                n_in = max(1, me%outflow%item%nInflows)
-                spm_x = min(max(0.0_dp, me%outflow%item%m_spm) * f_x, &
-                            max(0.0_dp, me%outflow%item%m_spm / n_in - me%spm_drawn))
-                me%spm_drawn = me%spm_drawn + spm_x
-                spm_x = -spm_x
-                if (allocated(me%outflow%item%m_contaminant%c) .and. allocated(me%cont_drawn%c)) then
-                    dj_contaminant_out%c = -min(max(0.0_dp, me%outflow%item%m_contaminant%c) * f_x, &
-                        max(0.0_dp, me%outflow%item%m_contaminant%c / n_in - me%cont_drawn%c))
-                    me%cont_drawn%c = me%cont_drawn%c - dj_contaminant_out%c
-                    dj_contaminant_out%m_dissolved = sum(dj_contaminant_out%c(:,:,PFAS_AQ))
-                end if
-            end if
+            ! Flood: draw up a share of the estuary reach below as it stood at the end of the
+            ! last displacement (it steps after this one), capped so that all the reaches
+            ! drawing from it together take no more than it holds. The sea is clean.
+            select type (dn => me%outflow%item)
+                type is (EstuaryReach)
+                    if (dn%volume > C%epsilon .and. allocated(dn%m_contaminant%c) &
+                        .and. allocated(me%cont_drawn%c)) then
+                        f_x = min(1.0_dp, dQ_out / dn%volume)
+                        n_in = max(1, dn%nInflows)
+                        me%spm_drawn = min(max(0.0_dp, dn%m_spm) * f_x, max(0.0_dp, dn%m_spm) / n_in)
+                        me%cont_drawn%c = min(max(0.0_dp, dn%m_contaminant%c) * f_x, &
+                                              max(0.0_dp, dn%m_contaminant%c) / n_in)
+                        me%cont_drawn%m_dissolved = sum(me%cont_drawn%c(:,:,PFAS_AQ))
+                        spm_x = -me%spm_drawn
+                        call dj_contaminant_out%multiply_scalar(me%cont_drawn, -1.0_dp)
+                    end if
+            end select
         end if
         me%m_spm = flushToZero(max(me%m_spm - spm_x, 0.0_dp))
         call me%m_contaminant%add_scaled(dj_contaminant_out, -1.0_dp)

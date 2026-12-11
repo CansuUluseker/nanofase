@@ -451,15 +451,16 @@ module DataOutputModule
                             class default; return
                         end select
 
-                        r = m_contaminant%getConcentration(reach%bedArea * sum(C%sedimentLayerDepth))
+                        ! Bed pools are per unit area [kg/m2], so the bulk-bed volume is the depth [m3/m2]
+                        r = m_contaminant%getConcentration(real(sum(C%sedimentLayerDepth), dp))
                         if (r%hasCriticalError() .or. .not. allocated(r%data)) then
                             call r%addToTrace(tr); call m_contaminant%finalise(); return
                         end if
                         C_contaminant = r%getDataAsRealDP()
-                        
+
                         total_sediment_mass = reach%bedSediment%Mf_bed_all()
                         if (total_sediment_mass > C%epsilon) then
-                            C_byMass = (sum(m_contaminant%c) + m_contaminant%m_dissolved) / total_sediment_mass
+                            C_byMass = sum(m_contaminant%c) / total_sediment_mass
                         else
                             C_byMass = 0.0_dp
                         end if
@@ -476,7 +477,7 @@ module DataOutputModule
                         write(iouOutputSediment, '(a)', advance='no') trim(str(t)) // "," // trim(date) // "," // &
                             trim(str(x)) // "," // trim(str(y)) // "," // &
                             trim(str(easts)) // "," // trim(str(norths)) // "," // trim(str(w)) // "," // reachType // "," // &
-                            trim(str(sum(m_contaminant%c(:,:,PFAS_AQ)) * reach%bedArea)) // "," // &
+                            trim(str(sum(m_contaminant%c) * reach%bedArea)) // "," // &
                             trim(str(C_contaminant)) // "," // &
                             trim(str(C_byMass)) // ","
                         do f = 1, C%contaminantDim(2)
@@ -500,7 +501,7 @@ module DataOutputModule
                                 
                                 total_sediment_mass = reach%bedSediment%colBedSedimentLayers(l)%item%M_f_layer()
                                 if (total_sediment_mass > C%epsilon) then
-                                    C_byMass_layer = (sum(m_contaminant%c) + m_contaminant%m_dissolved) / total_sediment_mass
+                                    C_byMass_layer = sum(m_contaminant%c) / total_sediment_mass
                                 else
                                     C_byMass_layer = 0.0_dp
                                 end if
@@ -511,7 +512,7 @@ module DataOutputModule
                             end do
                         end if
                         write(iouOutputSediment, '(a)') &
-                            trim(str(sum(m_buried%c(:,:,PFAS_AQ)) * reach%bedArea)) // "," // &
+                            trim(str(sum(m_buried%c) * reach%bedArea)) // "," // &
                             trim(str(reach%bedArea)) // "," // &
                             trim(str(reach%bedSediment%Mf_bed_all() * reach%bedArea)) // "," // &
                             trim(str(reach%bedSediment%Mf_bed_all() / sum(C%sedimentLayerDepth)))
@@ -533,7 +534,7 @@ module DataOutputModule
                         
                         total_sediment_mass = cell%getBedSedimentMass()
                         if (total_sediment_mass > C%epsilon) then
-                            C_byMass = (sum(m_contaminant%c) + m_contaminant%m_dissolved) / total_sediment_mass
+                            C_byMass = sum(m_contaminant%c) / total_sediment_mass
                         else
                             C_byMass = 0.0_dp
                         end if
@@ -544,7 +545,7 @@ module DataOutputModule
                         write(iouOutputSediment, '(a)', advance='no') trim(str(t)) // "," // trim(date) // "," // &
                             trim(str(x)) // "," // trim(str(y)) // "," // &
                             trim(str(easts)) // "," // trim(str(norths)) // "," // cell%aggregatedReachType // "," // &
-                            trim(str(sum(m_contaminant%c(:,:,PFAS_AQ)))) // "," // &
+                            trim(str(sum(m_contaminant%c))) // "," // &
                             trim(str(C_contaminant)) // "," // &
                             trim(str(C_byMass)) // ","
                         do f = 1, C%contaminantDim(2)
@@ -568,7 +569,7 @@ module DataOutputModule
                                     
                                     total_sediment_mass = bedSediment%colBedSedimentLayers(l)%item%M_f_layer()
                                     if (total_sediment_mass > C%epsilon) then
-                                        C_byMass_layer = (sum(m_contaminant%c) + m_contaminant%m_dissolved) / total_sediment_mass
+                                        C_byMass_layer = sum(m_contaminant%c) / total_sediment_mass
                                     else
                                         C_byMass_layer = 0.0_dp
                                     end if
@@ -580,7 +581,7 @@ module DataOutputModule
                             end associate
                         end if
                         write(iouOutputSediment, '(a)') &
-                            trim(str(sum(m_buried%c(:,:,PFAS_AQ)))) // "," // &
+                            trim(str(sum(m_buried%c))) // "," // &
                             trim(str(cell%getBedSedimentArea())) // "," // trim(str(cell%getBedSedimentMass())) // "," // &
                             trim(str(cell%getBedSedimentMass() / (cell%getBedSedimentArea() * sum(C%sedimentLayerDepth))))
                         call m_contaminant%finalise()
@@ -616,10 +617,9 @@ module DataOutputModule
                     profile_mass   = profile%bulkDensity * profile_volume
 
                     ! --- concentrations in kg/kg (mass / dry-soil mass) ---
+                    ! Totals sum every phase once (m_dissolved is an alias of the AQ part)
                     if (profile_mass > C%epsilon) then
-                        C_contaminant = ( sum(m_contaminant%get_phase(PFAS_AQ))        &
-                                        + sum(m_contaminant%get_phase(PFAS_SOL))    &
-                                        + m_contaminant%m_dissolved ) / profile_mass
+                        C_contaminant = sum(m_contaminant%c) / profile_mass
 
                         C_attached    =  sum(m_contaminant%get_phase(PFAS_SOL)) / profile_mass
                         C_dissolved   =  m_contaminant%m_dissolved          / profile_mass
@@ -639,6 +639,7 @@ module DataOutputModule
                         trim(str(i)) // "," // trim(profile%dominantLandUseName) // "," // &
                         trim(str(sum(m_contaminant%c(:,:,PFAS_AQ)))) // "," // &   ! m_contaminant_pristine_total(kg)
                         trim(str(sum(m_contaminant%c(:,:,PFAS_SOL)))) // "," // & ! m_contaminant_attached_total(kg)
+                        trim(str(sum(m_contaminant%c(:,:,PFAS_AWI)))) // "," // & ! m_contaminant_awi_total(kg)
                         trim(str(m_contaminant%m_dissolved)) // "," // &                        ! m_dissolved_total(kg)
                         trim(str(C_contaminant)) // "," // &                                    ! C_contaminant_total(kg/kg)
                         trim(str(C_attached)) // "," // &                                       ! C_contaminant_attached(kg/kg)
@@ -665,9 +666,7 @@ module DataOutputModule
                             layer_mass   = profile%bulkDensity * layer_volume
 
                             if (layer_mass > C%epsilon) then
-                                C_layer_total    = ( sum(m_contaminant%get_phase(PFAS_AQ))       &
-                                                + sum(m_contaminant%get_phase(PFAS_SOL))   &
-                                                + m_contaminant%m_dissolved ) / layer_mass
+                                C_layer_total    = sum(m_contaminant%c) / layer_mass
                                 C_dissolved_layer = m_contaminant%m_dissolved / layer_mass
                             else
                                 C_layer_total     = 0.0_dp
@@ -953,14 +952,16 @@ module DataOutputModule
             else
                 write(iouOutputSediment, '(a)') "#\twaterbody_type: dominant waterbody type in this cell"
             end if
-            write(iouOutputSediment, '(a)') "#\tm_contaminant_pristine_total(kg), " // &
+            write(iouOutputSediment, '(a)') "#\tm_contaminant_total(kg), " // &
                 "C_contaminant_total(kg/m3), C_contaminant_total(kg/kg): " // &
-                "contaminant mass (kg) and concentration (kg/m3, kg/kg dry weight) for all layers"
+                "contaminant mass (kg, all phases) and concentration (kg/m3 bulk bed, kg/kg dry weight) " // &
+                "for the active layers"
             write(iouOutputSediment, '(a)') "#\tm_contaminant_form_f(kg): contaminant mass for form f (kg)"
             if (C%includeSedimentLayerBreakdown) then
                 write(iouOutputSediment, '(a)') "#\tC_contaminant_li(kg/m3), C_contaminant_li(kg/kg): contaminant conc for layer i"
             end if
-            write(iouOutputSediment, '(a)') "#\tm_contaminant_pristine_buried(kg): contaminant mass buried (kg)"
+            write(iouOutputSediment, '(a)') "#\tm_contaminant_buried(kg): contaminant mass buried below the active layers " // &
+                "(kg, all phases); m_contaminant_total + m_contaminant_buried = bed storage in the mass balance"
             write(iouOutputSediment, '(a)') "#\tbed_area(m2): area of this bed sediment (m2)"
             write(iouOutputSediment, '(a)') "#\tsediment_mass(kg): total mass of fine sediment (kg)"
             write(iouOutputSediment, '(a)') "#\tsediment_density(kg/m3): average density of the sediment"
@@ -968,7 +969,7 @@ module DataOutputModule
         write(iouOutputSediment, '(a)', advance="no") "t,datetime,x,y,easts,norths," 
         if (C%includeWaterbodyBreakdown) write(iouOutputSediment, '(a)', advance='no') "w,"
         write(iouOutputSediment, '(a)', advance='no') &
-            "waterbody_type,m_contaminant_pristine_total(kg),C_contaminant_total(kg/m3)," // &
+            "waterbody_type,m_contaminant_total(kg),C_contaminant_total(kg/m3)," // &
             "C_contaminant_total(kg/kg),"
         write(iouOutputSediment, '(*(a))', advance='no') ("m_contaminant_form" // trim(str(f)) // "(kg),", f=1, C%contaminantDim(2))
         if (C%includeSedimentLayerBreakdown) then
@@ -976,7 +977,7 @@ module DataOutputModule
                 ("C_contaminant_l" // trim(str(i)) // "(kg/m3),C_contaminant_l" &
                 // trim(str(i)) // "(kg/kg),", i = 1, C%nSedimentLayers) 
         end if
-        write(iouOutputSediment, '(a)') "m_contaminant_pristine_buried(kg),bed_area(m2),sediment_mass(kg),sediment_density(kg/m3)"
+        write(iouOutputSediment, '(a)') "m_contaminant_buried(kg),bed_area(m2),sediment_mass(kg),sediment_density(kg/m3)"
     end subroutine
 
     subroutine writeHeadersSoilDataOutput(this)
@@ -994,8 +995,10 @@ module DataOutputModule
             write(iouOutputSoil, '(a)') "#\tp: soil profile index within this cell"
             write(iouOutputSoil, '(a)') "#\tland_use: dominant land use of this soil profile"
             write(iouOutputSoil, '(a)') "#\tm_contaminant_pristine_total(kg), "// &
-                "m_contaminant_attached_total(kg), m_dissolved_total(kg): " // &
-                "contaminant mass (AQ, SOL, SPM, AWI, FOAM, AIR) in whole soil profile"
+                "m_contaminant_attached_total(kg), m_contaminant_awi_total(kg): " // &
+                "contaminant mass in the whole soil profile dissolved in porewater (AQ), sorbed to soil (SOL) " // &
+                "and adsorbed at the air-water interface (AWI); their sum is the profile total"
+            write(iouOutputSoil, '(a)') "#\tm_dissolved_total(kg): dissolved mass again (equal to the AQ column)"
             write(iouOutputSoil, '(a)') "#\tC_contaminant_total(" // C%soilPECUnits // "), " // & 
                 "C_contaminant_attached(" // C%soilPECUnits // &
                 "), C_dissolved_total(" // C%soilPECUnits // "): contaminant concentration"
@@ -1026,7 +1029,8 @@ module DataOutputModule
             write(iouOutputSoil, '(a)') "#\tbulk_density(kg/m3): bulk density of this soil profile"
         end if
         write(iouOutputSoil, '(a)', advance="no") "t,datetime,x,y,easts,norths,p,land_use," // &
-            "m_contaminant_pristine_total(kg),m_contaminant_attached_total(kg),m_dissolved_total(kg)," // &
+            "m_contaminant_pristine_total(kg),m_contaminant_attached_total(kg),m_contaminant_awi_total(kg)," // &
+            "m_dissolved_total(kg)," // &
             "C_contaminant_total(" // C%soilPECUnits // "),C_contaminant_attached(" // C%soilPECUnits // &
             "),C_dissolved_total(" // C%soilPECUnits // "),"
         write(iouOutputSoil, '(*(a))', advance='no') ("m_contaminant_form" // trim(str(f)) // &

@@ -8,7 +8,7 @@ module SoilProfileModule
     use ResultModule, only: Result
     use AbstractSoilProfileModule
     use SoilLayerModule
-    use DataInputModule, only: DATASET
+    use DataInputModule, only: DATASET, LAND_USE_NAMES
     use ContaminantModule
     use PFASConstantsModule, only: PFAS_AQ, PFAS_SOL
     use PFASParameterisationModule, only: pfas_groundwater_residence_time
@@ -167,6 +167,8 @@ contains
             me%q_precip = me%q_precip_timeSeries(t)
             me%q_evap   = me%q_evap_timeSeries(t)
             me%q_in     = max(real(me%q_precip - me%q_evap, dp), 0.0_dp)
+            if (C%includeSoilEvapotranspiration) &
+                call withdrawSoilWater(me, max(real(me%q_evap - me%q_precip, dp), 0.0_dp))
 
             ! PFAS partitioning and transformation run once per step, inside
             ! SoilLayer%update (called by percolate); erosion takes the sorbed
@@ -180,11 +182,71 @@ contains
             me%m_contaminant = me%get_m_contaminant()
         else
             me%erodedSediment = 0.0_dp
+            call me%m_contaminant_in%add_scaled(j_contaminant_diffuseSource, me%area)
+            call me%m_contaminant_surfaceRunoff%add(me%m_contaminant_in)
+            call me%m_contaminant_surfaceRunoff%move_phase(PFAS_SOL, PFAS_AQ)
+            me%m_contaminant_surfaceRunoff%m_dissolved = sum(me%m_contaminant_surfaceRunoff%c(:,:,PFAS_AQ))
             me%m_contaminant = me%get_m_contaminant()
         end if
 
         call r%addToTrace("Updating " // trim(me%ref) // " on timestep #" // trim(str(t)))
     end function updateSoilProfile
+
+    subroutine withdrawSoilWater(me, deficit)
+        class(SoilProfile), intent(inout) :: me
+        real(dp), intent(in) :: deficit
+        real(dp) :: remaining, take
+        integer :: l
+        remaining = deficit
+        do l = 1, C%nSoilLayers
+            if (remaining <= 0.0_dp) exit
+            associate (layer => me%colSoilLayers(l)%item)
+                take = min(remaining, max(0.0_dp, layer%V_w - C%soilWiltingFraction * layer%V_FC))
+                layer%V_w = layer%V_w - take
+                remaining = remaining - take
+            end associate
+        end do
+    end subroutine
+
+    !> Soil texture inputs may be percentages (sum 100) or mass fractions (sum 1, e.g.
+    !! SoilGrids-derived kg/kg); fractions are converted to percent. Anything else falls
+    !! back to a loam (18% clay, 46% sand, 36% silt).
+    subroutine normaliseTexture(me)
+        class(SoilProfile), intent(inout) :: me
+        real :: total
+        total = me%clayContent + me%sandContent + me%siltContent
+        if (abs(total - 1.0) <= 0.01 .and. min(me%clayContent, me%sandContent, me%siltContent) >= 0.0) then
+            me%clayContent = 100.0 * me%clayContent / total
+            me%sandContent = 100.0 * me%sandContent / total
+            me%siltContent = 100.0 * me%siltContent / total
+        end if
+        if (abs(100.0 - me%clayContent - me%sandContent - me%siltContent) > 0.1) then
+            me%clayContent = 18.0; me%sandContent = 46.0; me%siltContent = 36.0
+        end if
+    end subroutine
+
+    subroutine setLandUse(me, haveLU3D)
+        class(SoilProfile), intent(inout) :: me
+        logical, intent(in) :: haveLU3D
+        real(dp) :: density(12), frac(12)
+        density = [real(dp) :: DATASET%earthwormDensityUrbanCapped, DATASET%earthwormDensityUrbanParks, &
+            DATASET%earthwormDensityUrbanGardens, DATASET%earthwormDensityUrbanGardens, &
+            DATASET%earthwormDensityArable, DATASET%earthwormDensityGrassland, &
+            DATASET%earthwormDensityDeciduous, DATASET%earthwormDensityConiferous, &
+            DATASET%earthwormDensityHeathland, 0, 0, 0]
+        frac = 0.0_dp
+        if (haveLU3D) then
+            if (size(DATASET%landUse, 1) == 12) frac = max(0.0_dp, real(DATASET%landUse(:, me%y, me%x), dp))
+        end if
+        if (sum(frac) <= 1.0e-6_dp) then
+            frac = 0.0_dp
+            frac(5) = 1.0_dp
+        end if
+        frac = frac / sum(frac)
+        me%dominantLandUseName = LAND_USE_NAMES(maxloc(frac, dim=1))
+        me%earthwormDensity = sum(frac * density)
+        me%isUrban = (frac(1) >= 0.99_dp)
+    end subroutine
 
     !> Dissolved PFAS carried off with surface runoff. The runoff is taken
     !! to mix completely with the porewater of a thin surface mixing zone (depth
@@ -479,7 +541,6 @@ contains
     function parseInputDataSoilProfile(me) result(r)
         class(SoilProfile)     :: me
         type(Result)           :: r
-        integer                :: landUse
         logical                :: haveSoil2D, haveLU3D
         integer                :: nx, ny, nlux, nluy, nluc
 
@@ -519,9 +580,7 @@ contains
             me%sandContent       = DATASET%soilTextureSandContent(me%y, me%x)
             me%siltContent       = DATASET%soilTextureSiltContent(me%y, me%x)
             me%coarseFragContent = DATASET%soilTextureCoarseFragContent(me%y, me%x)
-            if (abs(100.0 - me%clayContent - me%sandContent - me%siltContent) > 0.1) then
-                me%clayContent = 18.0; me%sandContent = 46.0; me%siltContent = 36.0
-            end if
+            call normaliseTexture(me)
             if (me%coarseFragContent == nf90_fill_real) me%coarseFragContent = 0.0
 
             me%d_grain  = me%calculateAverageGrainSize(me%clayContent, me%siltContent, me%sandContent)
@@ -536,52 +595,7 @@ contains
             me%usle_P  = DATASET%soilUslePFactor(me%y, me%x);  if (me%usle_P  == nf90_fill_double) me%usle_P  = 1.0
             me%usle_LS = DATASET%soilUsleLSFactor(me%y, me%x); if (me%usle_LS == nf90_fill_double) me%usle_LS = 0.3
 
-            if (haveLU3D) then
-                landUse = maxloc(DATASET%landUse(:, me%y, me%x), dim=1)  ! FIX: category along dim 1
-            else
-                landUse = 5
-            end if
-
-            select case (landUse)
-                case (1)
-                    me%earthwormDensity   = DATASET%earthwormDensityUrbanCapped
-                    me%dominantLandUseName= 'urban_no_soil'
-                case (2)
-                    me%earthwormDensity   = DATASET%earthwormDensityUrbanParks
-                    me%dominantLandUseName= 'urban_parks_leisure'
-                case (3)
-                    me%earthwormDensity   = DATASET%earthwormDensityUrbanGardens
-                    me%dominantLandUseName= 'urban_industrial_soil'
-                case (4)
-                    me%earthwormDensity   = DATASET%earthwormDensityUrbanGardens
-                    me%dominantLandUseName= 'urban_green_residential'
-                case (5)
-                    me%earthwormDensity   = DATASET%earthwormDensityArable
-                    me%dominantLandUseName= 'arable'
-                case (6)
-                    me%earthwormDensity   = DATASET%earthwormDensityGrassland
-                    me%dominantLandUseName= 'grassland'
-                case (7)
-                    me%earthwormDensity   = DATASET%earthwormDensityDeciduous
-                    me%dominantLandUseName= 'deciduous'
-                case (8)
-                    me%earthwormDensity   = DATASET%earthwormDensityConiferous
-                    me%dominantLandUseName= 'coniferous'
-                case (9)
-                    me%earthwormDensity   = DATASET%earthwormDensityHeathland
-                    me%dominantLandUseName= 'heathland'
-                case (10)
-                    me%earthwormDensity   = 0.0_dp
-                    me%dominantLandUseName= 'water'
-                case (11)
-                    me%earthwormDensity   = 0.0_dp
-                    me%dominantLandUseName= 'desert'
-                case default
-                    me%earthwormDensity   = 0.0_dp
-                    me%dominantLandUseName= 'other'
-            end select
-
-            me%isUrban = (me%dominantLandUseName == 'urban_no_soil')
+            call setLandUse(me, haveLU3D)
 
         else
             !--- Fallback path: no soil grids -> treat as water/urban-no-soil; use safe defaults ---
@@ -623,81 +637,52 @@ contains
 
     subroutine parseNewBatchDataSoilProfile(me)
         class(SoilProfile) :: me
-        integer            :: landUse
         logical            :: haveSoil2D, haveLU3D
-        integer            :: nx, ny, nlux, nluy, nluc
 
-        ! Refresh time series
+        ! Refresh time series (library order (x,y,t))
         deallocate(me%q_evap_timeSeries, me%q_precip_timeSeries)
         allocate(me%q_evap_timeSeries,   source=DATASET%evap(me%x, me%y, :))
         allocate(me%q_precip_timeSeries, source=DATASET%precip(me%x, me%y, :))
 
-        ! Check availability of spatial layers
+        ! Spatial soil arrays are stored (y,x), land use (category,y,x), as in parseInputData
         haveSoil2D = .false.
         if (allocated(DATASET%soilBulkDensity)) then
-            nx = size(DATASET%soilBulkDensity, 1)
-            ny = size(DATASET%soilBulkDensity, 2)
-            if (nx > 0 .and. ny > 0 .and. me%x >= 1 .and. me%y >= 1 &
-                .and. me%x <= nx .and. me%y <= ny) haveSoil2D = .true.
+            haveSoil2D = me%x >= 1 .and. me%y >= 1 .and. me%y <= size(DATASET%soilBulkDensity, 1) &
+                .and. me%x <= size(DATASET%soilBulkDensity, 2)
         end if
-
         haveLU3D = .false.
         if (allocated(DATASET%landUse)) then
-            nlux = size(DATASET%landUse, 1)
-            nluy = size(DATASET%landUse, 2)
-            nluc = size(DATASET%landUse, 3)
-            if (nlux > 0 .and. nluy > 0 .and. nluc > 0 .and. &
-                me%y >= 1 .and. me%x >= 1 .and. me%y <= nluy .and. me%x <= nluc) haveLU3D = .true.
+            haveLU3D = size(DATASET%landUse, 1) > 0 .and. me%x >= 1 .and. me%y >= 1 &
+                .and. me%y <= size(DATASET%landUse, 2) .and. me%x <= size(DATASET%landUse, 3)
         end if
 
         if (haveSoil2D) then
-            me%bulkDensity = DATASET%soilBulkDensity(me%x, me%y)
-            me%WC_sat      = DATASET%soilWaterContentSaturation(me%x, me%y)
-            me%WC_FC       = DATASET%soilWaterContentFieldCapacity(me%x, me%y)
-            me%K_s         = DATASET%soilHydraulicConductivity(me%x, me%y)
+            me%bulkDensity = DATASET%soilBulkDensity(me%y, me%x)
+            me%WC_sat      = DATASET%soilWaterContentSaturation(me%y, me%x)
+            me%WC_FC       = DATASET%soilWaterContentFieldCapacity(me%y, me%x)
+            me%K_s         = DATASET%soilHydraulicConductivity(me%y, me%x)
             if (me%WC_sat      == nf90_fill_real)    me%WC_sat      = 0.8
             if (me%WC_FC       == nf90_fill_real)    me%WC_FC       = 0.5
             if (me%K_s         == nf90_fill_real)    me%K_s         = 1e-6
             if (me%bulkDensity == nf90_fill_real)    me%bulkDensity = 1220.0
 
-            me%clayContent       = DATASET%soilTextureClayContent(me%x, me%y)
-            me%sandContent       = DATASET%soilTextureSandContent(me%x, me%y)
-            me%siltContent       = DATASET%soilTextureSiltContent(me%x, me%y)
-            me%coarseFragContent = DATASET%soilTextureCoarseFragContent(me%x, me%y)
-            if (abs(100.0 - me%clayContent - me%sandContent - me%siltContent) > 0.1) then
-                me%clayContent = 18.0
-                me%sandContent = 46.0
-                me%siltContent = 36.0
-            end if
+            me%clayContent       = DATASET%soilTextureClayContent(me%y, me%x)
+            me%sandContent       = DATASET%soilTextureSandContent(me%y, me%x)
+            me%siltContent       = DATASET%soilTextureSiltContent(me%y, me%x)
+            me%coarseFragContent = DATASET%soilTextureCoarseFragContent(me%y, me%x)
+            call normaliseTexture(me)
             if (me%coarseFragContent == nf90_fill_real) me%coarseFragContent = 0.0
 
             me%d_grain  = me%calculateAverageGrainSize(me%clayContent, me%siltContent, me%sandContent)
+            me%distributionSediment = me%calculateSizeDistribution( &
+                me%clayContent, me%siltContent, me%sandContent, C%includeClayEnrichment )
             me%porosity = DATASET%soilDefaultPorosity
 
-            me%usle_C  = DATASET%soilUsleCFactor(me%x, me%y);  if (me%usle_C  == nf90_fill_double) me%usle_C  = 0.00055095
-            me%usle_P  = DATASET%soilUslePFactor(me%x, me%y);  if (me%usle_P  == nf90_fill_double) me%usle_P  = 1.0
-            me%usle_LS = DATASET%soilUsleLSFactor(me%x, me%y); if (me%usle_LS == nf90_fill_double) me%usle_LS = 0.3
+            me%usle_C  = DATASET%soilUsleCFactor(me%y, me%x);  if (me%usle_C  == nf90_fill_double) me%usle_C  = 0.00055095
+            me%usle_P  = DATASET%soilUslePFactor(me%y, me%x);  if (me%usle_P  == nf90_fill_double) me%usle_P  = 1.0
+            me%usle_LS = DATASET%soilUsleLSFactor(me%y, me%x); if (me%usle_LS == nf90_fill_double) me%usle_LS = 0.3
 
-            if (haveLU3D) then
-                landUse = maxloc(DATASET%landUse(:, me%y, me%x), dim=1)
-            else
-                landUse = 5
-            end if
-            select case (landUse)
-                case (1);  me%earthwormDensity = DATASET%earthwormDensityUrbanCapped
-                case (2);  me%earthwormDensity = DATASET%earthwormDensityUrbanParks
-                case (3);  me%earthwormDensity = DATASET%earthwormDensityUrbanGardens
-                case (4);  me%earthwormDensity = DATASET%earthwormDensityUrbanGardens
-                case (5);  me%earthwormDensity = DATASET%earthwormDensityArable
-                case (6);  me%earthwormDensity = DATASET%earthwormDensityGrassland
-                case (7);  me%earthwormDensity = DATASET%earthwormDensityDeciduous
-                case (8);  me%earthwormDensity = DATASET%earthwormDensityConiferous
-                case (9);  me%earthwormDensity = DATASET%earthwormDensityHeathland
-                case default
-                    me%earthwormDensity = 0.0_dp
-            end select
-            me%isUrban = (landUse == 1)
-
+            call setLandUse(me, haveLU3D)
         else
             ! No soil grids in this batch: keep model stable with defaults
             me%bulkDensity = 1220.0_dp

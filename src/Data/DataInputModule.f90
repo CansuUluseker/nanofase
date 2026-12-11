@@ -18,6 +18,13 @@ module DataInputModule
     ! Legacy input variables are still accepted, but are mapped into PFAS_AQ by default.
     ! New PFAS-ready NetCDF/constants files should provide species x form x phase arrays.
 
+    !> Model land-use categories, in the order DATASET%landUse(category,y,x) holds them.
+    !! The input 'land_use' variable (l,y,x) is mapped onto these by its 'cat_names'
+    !! attribute (comma-separated text).
+    character(len=23), parameter, public :: LAND_USE_NAMES(12) = [character(len=23) :: &
+        'urban_no_soil', 'urban_parks_leisure', 'urban_industrial_soil', 'urban_green_residential', &
+        'arable', 'grassland', 'deciduous', 'coniferous', 'heathland', 'water', 'desert', 'other']
+
     !> The Database type is responsible for data input to the model. It parses data
     !! from the NetCDF and constant namelist files.
     type, public :: Database
@@ -201,7 +208,7 @@ module DataInputModule
         integer, allocatable :: nPointSources(:,:)
         integer :: maxPointSources                                              ! Maximum number of point sources in a cell in the whole environment
         ! Spatial 1D variables
-        real, allocatable :: landUse(:,:,:)
+        real, allocatable :: landUse(:,:,:)                   ! Land-use fractions (category,y,x), LAND_USE_NAMES order
 
         ! P-FASE PFAS species properties, read from the optional &pfas group of the
         ! constants file (all species-resolved, sized C%contaminantDim(1)). Partition
@@ -727,6 +734,9 @@ contains
             allocate(me%soilUslePFactor(ny,nx))
             me%soilUslePFactor = nf90_fill_real
         end if
+
+        ! Land-use fractions [-], (l,y,x) in the file -> (category,y,x) in LAND_USE_NAMES order
+        call readLandUse()
 
         ! Soil attachment — prefer explicit rate; otherwise efficiency (default fallback elsewhere)
         if (me%nc%hasVariable('soil_attachment_rate')) then
@@ -1358,6 +1368,77 @@ contains
         end subroutine
 
         !> Read an optional (x,y) PFAS property map. Left unallocated if absent.
+        !> Read 'land_use' (l,y,x) fractions into me%landUse(category,y,x), matching the file's
+        !! categories to LAND_USE_NAMES through its comma-separated 'cat_names' text attribute.
+        !! Without that attribute the file must hold the 12 model categories in model order.
+        !! Land use that cannot be matched is reported and left unread, so soil profiles
+        !! fall back to arable as before. Values outside [0,1] (fill) are read as 0.
+        subroutine readLandUse()
+            use netcdf, only: nf90_inquire_attribute, nf90_get_att, NF90_CHAR, NF90_NOERR
+            type(NcVariable) :: luVar
+            integer, allocatable :: shp(:)
+            real(dp), allocatable :: L3(:,:,:)                  ! (x,y,l) as returned by getData
+            character(len=2048) :: names
+            character(len=64) :: catName
+            integer :: nl, k, m, xtype, attLen, status, i0, i1
+            integer, allocatable :: catIndex(:)
+            if (allocated(me%landUse)) deallocate(me%landUse)
+            if (.not. me%nc%hasVariable('land_use')) return
+            luVar = me%nc%getVariable('land_use')
+            shp = luVar%getShape()
+            if (size(shp) /= 3) then
+                call LOGR%add("DataInput: WARNING - 'land_use' is not (l,y,x); land use ignored")
+                return
+            end if
+            if (shp(1) /= nx .or. shp(2) /= ny) then
+                call LOGR%add("DataInput: WARNING - 'land_use' is not on the model grid; land use ignored")
+                return
+            end if
+            nl = shp(3)
+            allocate(catIndex(nl)); catIndex = 0
+            status = nf90_inquire_attribute(luVar%parent%id, luVar%id, 'cat_names', xtype=xtype, len=attLen)
+            if (status == NF90_NOERR .and. xtype == NF90_CHAR .and. attLen <= len(names)) then
+                names = ''
+                status = nf90_get_att(luVar%parent%id, luVar%id, 'cat_names', names)
+                i0 = 1
+                do k = 1, nl
+                    if (i0 > attLen) exit
+                    i1 = index(names(i0:attLen), ',')
+                    if (i1 == 0) then
+                        catName = names(i0:attLen)
+                        i0 = attLen + 1
+                    else
+                        catName = names(i0:i0+i1-2)
+                        i0 = i0 + i1
+                    end if
+                    catName = adjustl(catName)
+                    do m = 1, size(LAND_USE_NAMES)
+                        if (trim(catName) == trim(LAND_USE_NAMES(m))) catIndex(k) = m
+                    end do
+                    if (catIndex(k) == 0) call LOGR%add("DataInput: WARNING - land use category '" &
+                        // trim(catName) // "' is not a model category; its fraction is ignored")
+                end do
+            else if (nl == size(LAND_USE_NAMES)) then
+                catIndex = [(k, k = 1, nl)]
+                call LOGR%add("DataInput: 'land_use' has no text 'cat_names'; assuming the 12 model categories in order")
+            end if
+            if (all(catIndex == 0)) then
+                call LOGR%add("DataInput: WARNING - 'land_use' categories could not be identified " // &
+                    "(cat_names must be comma-separated text); land use ignored")
+                return
+            end if
+            allocate(L3(nx, ny, nl))
+            call luVar%getData(L3)
+            allocate(me%landUse(size(LAND_USE_NAMES), ny, nx))
+            me%landUse = 0.0
+            do k = 1, nl
+                if (catIndex(k) == 0) cycle
+                me%landUse(catIndex(k), :, :) = me%landUse(catIndex(k), :, :) &
+                    + real(transpose(merge(L3(:,:,k), 0.0_dp, L3(:,:,k) >= 0.0_dp .and. L3(:,:,k) <= 1.0001_dp)))
+            end do
+            call LOGR%add("DataInput: Read 'land_use' (" // trim(str(count(catIndex > 0))) // " categories)")
+        end subroutine
+
         subroutine readPfasMap2D(name, map)
             character(len=*), intent(in)         :: name
             real(dp), allocatable, intent(inout) :: map(:,:)

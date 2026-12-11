@@ -89,9 +89,8 @@ contains
         ! ensure an SPM vector exists for the reactor
         if (allocated(me%C_spm)) deallocate(me%C_spm)
         allocate(me%C_spm(C%nSizeClassesSpm), stat=istat)
-        if (istat /= 0) then
-            allocate(me%C_spm(1)); me%C_spm = 0.0_dp
-        end if
+        if (istat /= 0) allocate(me%C_spm(1))
+        me%C_spm = 0.0_dp      ! set on every update; zero until then (was left uninitialised)
 
         ! Create the bed and reactor
         allocate(BedSediment :: me%bedSediment)
